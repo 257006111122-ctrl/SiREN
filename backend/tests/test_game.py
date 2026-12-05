@@ -48,6 +48,27 @@ def login(client, username="operator", password="siren-dev") -> dict:
     return {"Authorization": f"Bearer {resp.json()['token']}"}
 
 
+def propose(client, ops, iid, members, vehicle_id=None, water_source_id=None) -> dict:
+    """Verify the report (the virtual operator's first step) and propose the crew."""
+    assert client.post(f"/incidents/{iid}/verify", headers=ops).status_code == 200
+    resp = client.post(f"/incidents/{iid}/dispatch-requests", headers=ops,
+                       json={"members": members, "vehicle_id": vehicle_id,
+                             "water_source_id": water_source_id})
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def approve(sim, store, clock) -> None:
+    """Advance past the approval delay until the virtual komandan answers every proposal."""
+    delay = float(store.config.get("game.approval_delay_minutes", 0.2)) + 0.1
+    for _ in range(6):
+        clock.advance(delay)
+        sim.tick(store.now_seconds())
+        if not store.dispatch_requests(status="pending"):
+            return
+    raise AssertionError("virtual komandan did not answer the pending proposals")
+
+
 def test_mock_toggle_in_real_mode(tmp_path):
     client, store, hub, clock, app = make_env(tmp_path, mode="real")
     ops = login(client)
@@ -127,13 +148,17 @@ def test_crew_lifecycle_dispatch_to_selesai(tmp_path):
     client, store, hub, clock, app = make_env(tmp_path)
     ops = login(client)
     sim = app.state.sim
+    store.config = store.config.replaced("game.approval_reject_probability", 0.0)
     iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.288, "lon": 108.246},
                       headers=ops).json()["id"]
-    resp = client.post(f"/incidents/{iid}/assignments",
-                       json={"members": ["A", "B"], "vehicle_id": "v1", "water_source_id": "w1"},
-                       headers=ops)
-    assert resp.status_code == 201, resp.text
-    route_min = resp.json()["route"]["total_minutes"]
+    body = propose(client, ops, iid, ["A", "B"], "v1", "w1")
+    route_min = body["route"]["total_minutes"]
+    assert store.incident(iid)["level"] is None  # a human proposal does not invent a level
+
+    approve(sim, store, clock)
+    assert store.member("A")["status"] == "Dispatched"
+    assert store.incident(iid)["status"] == "Dispatched"
+    assert store.assignments(iid)[0]["status"] == "Dispatched"
 
     clock.advance(store.config.get("game.departure_delay_minutes", 1) + 0.1)
     sim.tick(store.now_seconds())
@@ -171,8 +196,90 @@ def test_crew_lifecycle_dispatch_to_selesai(tmp_path):
     assert "incident.updated" in log_types and "member.status" in log_types
 
 
+def test_sim_runs_the_flow_and_komandan_accepts(tmp_path):
+    """The virtual operator verifies and proposes; the virtual komandan answers; no human in game mode."""
+    client, store, hub, clock, app = make_env(tmp_path)
+    ops = login(client)
+    sim = app.state.sim
+    store.config = store.config.replaced("game.approval_reject_probability", 0.0)
+    client.post("/reset-operations", headers=ops)  # deterministic slate: no seeded incidents
+    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.288, "lon": 108.246},
+                      headers=ops).json()["id"]
+
+    sim.tick(store.now_seconds())  # first tick only arms the verify timer
+    clock.advance(float(store.config.get("game.verify_delay_minutes", 0.4)) + 0.1)
+    sim.tick(store.now_seconds())
+    inc = store.incident(iid)
+    assert inc["verified_at"] and inc["level"] in store.config.get("incident_level")
+    pending = store.dispatch_requests(status="pending")
+    assert [r["incident_id"] for r in pending] == [iid]
+    assert store.assignments(iid) == []  # approval is what creates the assignments
+
+    clock.advance(float(store.config.get("game.approval_delay_minutes", 0.2)) + 0.1)
+    sim.tick(store.now_seconds())
+    assert store.dispatch_requests(status="pending") == []
+    assert store.assignments(iid)
+    assert store.incident(iid)["status"] == "Dispatched"
+    assert {m["status"] for m in store.members()} >= {"Dispatched"}
+    decided = [l for l in store.event_log(50) if l["type"] == "dispatch.decided"]
+    assert decided and decided[0]["payload"]["request"]["status"] == "accepted"
+
+
+def test_sim_komandan_rejection_leaves_the_crew_at_the_post(tmp_path):
+    client, store, hub, clock, app = make_env(tmp_path)
+    ops = login(client)
+    sim = app.state.sim
+    store.config = store.config.replaced("game.approval_reject_probability", 1.0)
+    client.post("/reset-operations", headers=ops)
+    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.288, "lon": 108.246},
+                      headers=ops).json()["id"]
+
+    sim.tick(store.now_seconds())  # first tick only arms the verify timer
+    clock.advance(float(store.config.get("game.verify_delay_minutes", 0.4)) + 0.1)
+    sim.tick(store.now_seconds())
+    clock.advance(float(store.config.get("game.approval_delay_minutes", 0.2)) + 0.1)
+    sim.tick(store.now_seconds())
+
+    assert store.dispatch_requests(status="pending") == []
+    rejected = store.dispatch_requests(status="rejected")
+    assert [r["incident_id"] for r in rejected] == [iid]
+    assert rejected[0]["reason"] in store.config.get("game.reject_reasons")
+    assert store.assignments(iid) == []
+    assert store.incident(iid)["status"] == "Baru"
+    assert store.member("A")["status"] == "Standby"
+
+
+def test_fuel_burns_while_moving_and_refills_at_post(tmp_path):
+    client, store, hub, clock, app = make_env(tmp_path)
+    ops = login(client)
+    store.config = store.config.replaced("game.fuel_per_km.patrol_car", 10.0) \
+        .replaced("game.approval_reject_probability", 0.0)
+    sim = app.state.sim
+    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.288, "lon": 108.246},
+                      headers=ops).json()["id"]
+    body = propose(client, ops, iid, ["A"], "v3")
+    route_min = body["route"]["total_minutes"]
+
+    approve(sim, store, clock)
+    clock.advance(store.config.get("game.departure_delay_minutes", 1) + 0.1)
+    sim.tick(store.now_seconds())
+    clock.advance(route_min + 0.1)
+    sim.tick(store.now_seconds())
+    assert store.vehicle("v3")["fuel_pct"] < 100.0
+    log_types = [row["type"] for row in store.event_log(50)]
+    assert "vehicle.fuel" in log_types
+
+    clock.advance(store.config.get("game.scene_minutes", 12) + 30)
+    sim.tick(store.now_seconds())
+    clock.advance(30)
+    sim.tick(store.now_seconds())
+    assert store.incident(iid)["status"] == "Selesai"
+    assert store.vehicle("v3")["fuel_pct"] == 100.0
+
+
 def test_standby_pings_keep_freshness_live(tmp_path):
     client, store, hub, clock, app = make_env(tmp_path)
+    store.config = store.config.replaced("game.auto_dispatch", False)  # keep crews at the post
     sim = app.state.sim
     interval = float(store.config.get("position.ping_standby_seconds", 300))
     for _ in range(12):
@@ -197,12 +304,13 @@ def test_crew_moves_along_route_geometry(tmp_path, monkeypatch):
                 "total_minutes": 10.0, "total_km": 4.0, "warnings": []}
 
     monkeypatch.setattr(game.routing_mod, "build_route", fake_build_route)
+    store.config = store.config.replaced("game.approval_reject_probability", 0.0)
     iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.288, "lon": 108.246},
                       headers=ops).json()["id"]
-    resp = client.post(f"/incidents/{iid}/assignments",
-                       json={"members": ["A"], "vehicle_id": "v1"}, headers=ops)
-    assert resp.json()["route"]["provider"] == "valhalla"
+    body = propose(client, ops, iid, ["A"], "v1")
+    assert body["route"]["provider"] == "valhalla"
 
+    approve(app.state.sim, store, clock)
     clock.advance(store.config.get("game.departure_delay_minutes", 1) + 0.1)
     app.state.sim.tick(store.now_seconds())
     assert store.member("A")["status"] == "EnRoute"
@@ -223,13 +331,14 @@ def test_crew_moves_along_route_geometry(tmp_path, monkeypatch):
 def test_officer_reports_restriction_while_enroute(tmp_path):
     client, store, hub, clock, app = make_env(tmp_path)
     ops = login(client)
-    store.config = store.config.replaced("game.restriction_report_probability", 1.0)
+    store.config = store.config.replaced("game.restriction_report_probability", 1.0) \
+        .replaced("game.approval_reject_probability", 0.0)
     iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.288, "lon": 108.246},
                       headers=ops).json()["id"]
-    client.post(f"/incidents/{iid}/assignments",
-                json={"members": ["A"], "vehicle_id": "v1"}, headers=ops)
-    clock.advance(store.config.get("game.departure_delay_minutes", 1) + 0.5)
+    propose(client, ops, iid, ["A"], "v1")
     sim = app.state.sim
+    approve(sim, store, clock)
+    clock.advance(store.config.get("game.departure_delay_minutes", 1) + 0.5)
     sim.tick(store.now_seconds())
     sim.tick(store.now_seconds())
     pending = [r for r in store.restrictions("pending")]

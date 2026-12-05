@@ -2,6 +2,7 @@
   {
     "id": "I-25",
     "type": "Kebakaran dapur rumah",
+    "level": "Menengah",
     "status": "Selesai",
     "lat": -7.34,
     "lon": 108.235,

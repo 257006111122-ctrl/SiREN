@@ -9,11 +9,13 @@ Indonesian wording. The WebSocket endpoint lives in siren.ws.
 from __future__ import annotations
 
 import secrets
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import Body, FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
+from siren import dispatch as dispatch_mod
+from siren import report as report_mod
 from siren import routing as routing_mod
 from siren import state as state_mod
 from siren import texts
@@ -22,7 +24,7 @@ from siren.config import Config, ConfigError
 from siren.geo import normalize_geometry
 from siren.restrictions import VALID_VERIFY_STATUSES
 from siren.state import TIMESTAMP_FIELD, TransitionError
-from siren.store import Conflict, LinkError, NotFound, Store
+from siren.store import Conflict, LinkError, NotFound, StateConflict, Store
 from siren.timeutil import add_minutes, today
 
 ACCESS_TOKENS: dict[str, dict] = {}
@@ -37,10 +39,6 @@ class AuthError(Exception):
     def __init__(self, status: int, detail: str) -> None:
         super().__init__(detail)
         self.status = status
-
-
-class Busy(Exception):
-    """A member is already dispatched to another active incident (HTTP 409)."""
 
 
 class ConfirmRequired(Exception):
@@ -64,27 +62,6 @@ def _actor(account: dict | None) -> tuple[str | None, str | None]:
     if not account:
         return None, None
     return account["id"], account.get("member_id")
-
-
-def dispatch_warnings(config: Config, store: Store, members: list[dict], vehicle_id: str | None) -> list[str]:
-    """Operational warnings shown before dispatch; the UI never blocks on them (§5.5)."""
-    flags = config.get("dispatch", {}) or {}
-    warnings: list[str] = []
-    if not vehicle_id and flags.get("warn_missing_vehicle", True):
-        warnings.append(texts.warn_missing_vehicle())
-    teams = {m["team_id"] for m in members}
-    if len(teams) > 1 and flags.get("warn_cross_team", True):
-        warnings.append(texts.warn_cross_team(len(teams)))
-    if vehicle_id:
-        veh = store.vehicle(vehicle_id)
-        if veh["status"] != "Standby" and flags.get("warn_vehicle_in_use", True):
-            warnings.append(texts.warn_vehicle_in_use(veh["name"], config.label("vehicle_status", veh["status"])))
-    if flags.get("warn_stale_gps", True):
-        for m in members:
-            fresh, age = store.freshness(m["id"])
-            if fresh != "live":
-                warnings.append(texts.warn_stale_gps(m["name"], fresh, age))
-    return warnings
 
 
 def create_app(store: Store, config: Config | None = None, hub: Any = None, sim: Any = None) -> FastAPI:
@@ -120,7 +97,13 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
             if sim_task is not None:
                 sim_task.cancel()
 
-    app = FastAPI(title="SiREN API", version="0.1.0", lifespan=lifespan)
+    # Native OTel telemetry off: fastapi 0.165 enables it whenever any global
+    # provider looks configured, but opentelemetry-api 1.46 deprecated the
+    # private `_logs` module it imports — ProxyLoggerProvider is not recognised
+    # as unconfigured and get_logger() is keyword-only there, so every request
+    # 500s. SiREN emits no telemetry (offline design); disable it explicitly.
+    app = FastAPI(title="SiREN API", version="0.1.0", lifespan=lifespan,
+                  telemetry={"tracing": False, "metrics": False, "logs": False})
     app.state.store = store
     app.state.config = config
     app.state.hub = hub
@@ -145,9 +128,13 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
     async def _on_config(_request: Request, exc: ConfigError) -> JSONResponse:
         return _error(400, "invalid_value", str(exc), exc.allowed)
 
-    @app.exception_handler(Busy)
-    async def _on_busy(_request: Request, exc: Busy) -> JSONResponse:
+    @app.exception_handler(dispatch_mod.Busy)
+    async def _on_busy(_request: Request, exc: dispatch_mod.Busy) -> JSONResponse:
         return _error(409, "already_dispatched", str(exc))
+
+    @app.exception_handler(dispatch_mod.DispatchError)
+    async def _on_dispatch(_request: Request, exc: dispatch_mod.DispatchError) -> JSONResponse:
+        return _error(exc.status, "dispatch_refused", str(exc))
 
     @app.exception_handler(ConfirmRequired)
     async def _on_confirm(_request: Request, exc: ConfirmRequired) -> JSONResponse:
@@ -156,6 +143,10 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
     @app.exception_handler(Conflict)
     async def _on_conflict(_request: Request, exc: Conflict) -> JSONResponse:
         return _error(400, "conflict", str(exc))
+
+    @app.exception_handler(StateConflict)
+    async def _on_state_conflict(_request: Request, exc: StateConflict) -> JSONResponse:
+        return _error(409, "conflict", str(exc))
 
     @app.exception_handler(NotFound)
     async def _on_not_found(_request: Request, exc: NotFound) -> JSONResponse:
@@ -174,12 +165,25 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
         return _error(400, "invalid_input", str(exc))
 
     def emit(request: Request, etype: str, payload: dict, text: str,
-             account: dict | None = None, incident_id: str | None = None) -> None:
+             account: dict | None = None, incident_id: str | None = None,
+             member_id: str | None = None) -> None:
+        """Record an event and broadcast it. `member_id` overrides the actor member —
+        used by the simulator, which acts as a member without an account."""
         acc_id, mem_id = _actor(account)
+        if member_id is not None:
+            mem_id = member_id
         envelope = store.record_event(etype, payload, text, actor_account_id=acc_id,
                                       actor_member_id=mem_id, incident_id=incident_id)
         if app.state.hub is not None:
             app.state.hub.broadcast(envelope)
+
+    def _dispatch_emit(request: Request, account: dict | None) -> Callable[..., None]:
+        """Adapter giving siren.dispatch the same emitter as the routes."""
+        def emit_event(etype: str, payload: dict, text: str, *, incident_id: str | None = None,
+                       member_id: str | None = None) -> None:
+            emit(request, etype, payload, text, account=account, incident_id=incident_id,
+                 member_id=member_id)
+        return emit_event
 
     # ---- live state ----
 
@@ -190,6 +194,32 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
     @app.get("/log")
     def log(request: Request, incident_id: str | None = None, limit: int = 50) -> list[dict]:
         return store.event_log(limit=limit, incident_id=incident_id)
+
+    @app.get("/log/text")
+    def log_text(request: Request, incident_id: str | None = None, limit: int = 100) -> PlainTextResponse:
+        """The event log as plain text — paste-ready for another agency's report (docs/newFinding.md item 3)."""
+        _account(request)
+        return PlainTextResponse(report_mod.log_text(store, config, incident_id=incident_id, limit=limit))
+
+    @app.get("/incidents/{id}/report")
+    def incident_report_text(request: Request, id: str) -> PlainTextResponse:
+        """One dispatch report per incident, plain text: who was sent, where, when, on what
+        vehicle and what water source."""
+        _account(request)
+        store.incident(id)
+        return PlainTextResponse(report_mod.incident_report(store, config, id))
+
+    @app.post("/reset-operations")
+    def reset_operations(request: Request) -> dict:
+        """Surgical daily reset (docs/siren.md §Operations reset): delete incidents,
+        assignments, reporter links and the event log, put members/vehicles back to
+        Standby; accounts, vehicles, water sources and restrictions stay. Archive the
+        database first if the day's history must survive — setup.sh --fresh archives
+        before resetting. Operator only."""
+        actor = _account(request, role="operator")
+        counts = store.reset_operations()
+        emit(request, "ops.reset", {"cleared": counts}, texts.ops_reset(counts), actor)
+        return {"cleared": counts}
 
     # ---- auth ----
 
@@ -263,7 +293,7 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
         actor = _account(request, role="operator")
         busy = [a for a in store.assignments() if a["member_id"] == id and a["status"] in state_mod.ACTIVE_ASSIGNMENT]
         if busy:
-            raise Busy(f"member {id} masih ditugaskan di {busy[0]['incident_id']}")
+            raise dispatch_mod.Busy(f"member {id} masih ditugaskan di {busy[0]['incident_id']}")
         row = store.delete_member(id)
         emit(request, "member.updated", {"member_id": id, "name": row["name"], "removed": True},
              f"Anggota {row['name']} dihapus", account=actor)
@@ -353,7 +383,7 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
     def create_team(request: Request, body: dict = Body(...)) -> dict:
         account = _account(request, role="operator")
         row = store.create_team(body)
-        emit(request, "config.updated", {"kind": "team", "team": row},
+        emit(request, "team.updated", {"team_id": row["id"], "team": row},
              texts.master_data("regu", "ditambah", row["name"]), account)
         return row
 
@@ -365,7 +395,7 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
     def create_member(request: Request, body: dict = Body(...)) -> dict:
         account = _account(request, role="operator")
         row = store.create_member(body)
-        emit(request, "config.updated", {"kind": "member", "member": row},
+        emit(request, "member.updated", {"member_id": row["id"], "member": row},
              texts.master_data("anggota", "ditambah", row["name"]), account)
         return row
 
@@ -408,7 +438,7 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
     def create_profile(request: Request, body: dict = Body(...)) -> dict:
         account = _account(request, role="operator")
         row = store.create_profile(body)
-        emit(request, "config.updated", {"kind": "vehicle_profile", "vehicle_profile": row},
+        emit(request, "config.updated", {"key": f"vehicle_profiles.{row['id']}", "value": row},
              texts.master_data("profil kendaraan", "ditambah", row["name"]), account)
         return row
 
@@ -419,8 +449,23 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
     @app.post("/vehicles", status_code=201)
     def create_vehicle(request: Request, body: dict = Body(...)) -> dict:
         account = _account(request, role="operator")
+        if "vehicle_type" not in body:
+            raise ValueError("vehicle_type is required")
+        config.validate("vehicle_types", body["vehicle_type"])
+        if body.get("profile_id"):
+            store.vehicle_profile(body["profile_id"])
+        if body.get("team_id") and not any(t["id"] == body["team_id"] for t in store.teams()):
+            raise NotFound(f"team {body['team_id']} not found")
+        fuel = body.get("fuel_pct")
+        if fuel is not None:
+            try:
+                pct = float(fuel)
+            except (TypeError, ValueError):
+                raise ValueError("fuel_pct must be a number between 0 and 100")
+            if not 0 <= pct <= 100:
+                raise ValueError("fuel_pct must be between 0 and 100")
         row = store.create_vehicle(body)
-        emit(request, "config.updated", {"kind": "vehicle", "vehicle": row},
+        emit(request, "vehicle.updated", {"vehicle_id": row["id"], "vehicle": row},
              texts.master_data("kendaraan", "ditambah", row["name"]), account)
         return row
 
@@ -439,9 +484,22 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
             if target == "Standby":
                 data.setdefault("eta_minutes", None)
         row = store.update_vehicle(id, data)
-        emit(request, "config.updated", {"kind": "vehicle", "vehicle": row},
+        emit(request, "vehicle.updated", {"vehicle_id": row["id"], "vehicle": row},
              texts.master_data("kendaraan", "diubah", row["name"]), account)
         return row
+
+    @app.delete("/vehicles/{id}")
+    def remove_vehicle(request: Request, id: str) -> dict:
+        """Remove a vehicle from the database; a vehicle that is still dispatched is refused."""
+        actor = _account(request, role="operator")
+        busy = [a for a in store.assignments()
+                if a["vehicle_id"] == id and a["status"] in state_mod.ACTIVE_ASSIGNMENT]
+        if busy:
+            raise dispatch_mod.Busy(f"vehicle {id} masih ditugaskan di {busy[0]['incident_id']}")
+        row = store.delete_vehicle(id)
+        emit(request, "vehicle.updated", {"vehicle_id": id, "name": row["name"], "removed": True},
+             f"Kendaraan {row['name']} dihapus", actor)
+        return {"id": id, "name": row["name"], "removed": True}
 
     @app.get("/water-sources")
     def water_sources(request: Request, status: str = "all") -> list[dict]:
@@ -509,6 +567,11 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
         account = _account(request)
         inc = store.incident(id)
         data = dict(body)
+        # Verification is an action (POST /incidents/{id}/verify), not a patchable field.
+        data.pop("verified_at", None)
+        data.pop("verified_by", None)
+        if data.get("level") is not None:
+            config.validate("incident_level", data["level"])
         target = data.get("status")
         if target is not None:
             state_mod.check(config, "incident", inc["status"], target)
@@ -519,70 +582,58 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
         if target is not None:
             emit(request, "incident.updated", {"incident_id": row["id"], "status": row["status"], "incident": row},
                  texts.incident_updated(config, row), account, row["id"])
+        elif "level" in data:
+            # A level-only patch still has to reach every open dashboard.
+            emit(request, "incident.updated", {"incident_id": row["id"], "status": row["status"], "incident": row},
+                 texts.incident_level_set(config, row), account, row["id"])
         return row
 
     # ---- dispatch ----
 
-    @app.post("/incidents/{id}/assignments", status_code=201)
-    def dispatch(request: Request, id: str, body: dict = Body(...)) -> dict:
-        account = _account(request)
+    @app.post("/incidents/{id}/verify")
+    def verify_incident(request: Request, id: str) -> dict:
+        """Confirm a report is real (docs/newFinding.md item 1). Operator only: a report
+        created by phone/link stays unverified until someone signs it off here, and
+        dispatch refuses anything that has not been verified."""
+        actor = _account(request, role="operator")
         inc = store.incident(id)
-        member_ids = list(body.get("members") or [])
-        if not member_ids:
-            raise Conflict("at least one member is required")
-        if len(member_ids) > int(config.get("dispatch.max_members_per_assignment", 12)):
-            raise Conflict("too many members in one assignment")
-        busy = sorted(
-            f"member {store.member(a['member_id'])['name']} is already dispatched to {a['incident_id']}"
-            for a in store.assignments()
-            if a["status"] in state_mod.ACTIVE_ASSIGNMENT
-            and a["member_id"] in member_ids
-            and a["incident_id"] != id
-        )
-        if busy:
-            raise Busy("; ".join(sorted(set(busy))))
-        members = [store.member(mid) for mid in member_ids]
-        vehicle_id = body.get("vehicle_id")
-        if vehicle_id:
-            store.vehicle(vehicle_id)
-        water_source_id = body.get("water_source_id")
-        if water_source_id:
-            store.water_source(water_source_id)
+        if inc.get("verified_at"):
+            raise StateConflict(f"incident {id} is already verified")
+        row = store.update_incident(id, {"verified_at": store.now_iso(), "verified_by": actor["id"]})
+        emit(request, "incident.updated", {"incident_id": id, "status": row["status"], "incident": row},
+             texts.incident_verified(config, row, actor["username"]), actor, id)
+        return row
 
-        warnings = dispatch_warnings(config, store, members, vehicle_id)
-        assignments = store.create_assignments(id, member_ids, vehicle_id, water_source_id,
-                                               body.get("roles"))
+    @app.post("/incidents/{id}/dispatch-requests", status_code=201)
+    def propose_dispatch(request: Request, id: str, body: dict = Body(...)) -> dict:
+        """Propose a crew for the incident to each involved team's komandan. Nothing moves
+        until they answer: members, vehicles and the incident stay as they are."""
+        account = _account(request)
+        return dispatch_mod.propose(config, store, _dispatch_emit(request, account), account, id, body)
 
-        for mid in member_ids:
-            state_mod.apply_member_status(config, store, mid, "Dispatched")
+    @app.get("/dispatch-requests")
+    def dispatch_requests(request: Request, status: str = "pending",
+                          incident_id: str | None = None) -> list[dict]:
+        """Proposals, newest first. `status` filters (pending/accepted/rejected/withdrawn/all)."""
+        _account(request)
+        if status != "all":
+            config.validate("dispatch_request_status", status)
+        return store.dispatch_requests(status=status, incident_id=incident_id)
 
-        route = None
-        if vehicle_id:
-            try:
-                route = routing_mod.build_route(config, store, vehicle_id,
-                                                {"lat": inc["lat"], "lon": inc["lon"]}, water_source_id)
-                store.update_vehicle(vehicle_id, {"eta_minutes": route["total_minutes"]})
-                warnings.extend(route.get("warnings", []))
-            except routing_mod.RoutingError as exc:
-                warnings.append(f"route not planned: {exc}")
+    @app.post("/dispatch-requests/{id}/decision")
+    def decide_dispatch(request: Request, id: str, body: dict = Body(...)) -> dict:
+        """The team's komandan answers: 'accepted' creates the assignments and moves the
+        crew to Dispatched; 'rejected' leaves everyone Standby (optional reason)."""
+        account = _account(request)
+        reason = (body.get("reason") or "").strip() or None
+        return dispatch_mod.decide(config, store, _dispatch_emit(request, account), account, id,
+                                   body.get("decision"), reason)
 
-        updated = [a for a in store.assignments(id) if a["status"] in state_mod.ACTIVE_ASSIGNMENT]
-        veh_row = store.vehicle(vehicle_id) if vehicle_id else None
-        names = [m["name"] for m in members]
-        ws_name = store.water_source(water_source_id)["name"] if water_source_id else None
-        emit(request, "assignment.updated",
-             {"incident_id": id, "assignments": updated, "vehicle_id": vehicle_id,
-              "water_source_id": water_source_id},
-             texts.dispatch_sent(config, inc, veh_row["name"] if veh_row else None, names, ws_name, len(names)),
-             account, id)
-        for m in members:
-            row = store.member(m["id"])
-            emit(request, "member.status", {"member_id": row["id"], "status": row["status"], "incident_id": id},
-                 texts.member_status(config, row), account, id)
-        inc_row = store.incident(id)
-        emit(request, "incident.updated", {"incident_id": id, "status": inc_row["status"], "incident": inc_row},
-             texts.incident_updated(config, inc_row), account, id)
-        return {"incident": inc_row, "assignments": updated, "warnings": warnings, "route": route}
+    @app.delete("/dispatch-requests/{id}")
+    def withdraw_dispatch(request: Request, id: str) -> dict:
+        """Cancel a proposal before the komandan answers. Operator only."""
+        account = _account(request)
+        return dispatch_mod.withdraw(config, store, _dispatch_emit(request, account), account, id)
 
     @app.patch("/assignments/{id}")
     def patch_assignment(request: Request, id: str, body: dict = Body(...)) -> dict:
@@ -660,6 +711,24 @@ def create_app(store: Store, config: Config | None = None, hub: Any = None, sim:
         emit(request, "vehicle.water_level",
              {"vehicle_id": id, "level": state["level"], "source": state["source"], "confirmed_at": state["confirmed_at"]},
              texts.refill_done(config, row["name"]), account)
+        return row
+
+    @app.post("/vehicles/{id}/fuel")
+    def set_fuel(request: Request, id: str, body: dict = Body(...)) -> dict:
+        """Fuel gauge report (percent) by operator or officer; the simulator burns fuel
+        along driven distance and refills at the post after a mission."""
+        account = _account(request)
+        if "fuel_pct" not in body:
+            raise ValueError("fuel_pct is required")
+        try:
+            pct = float(body["fuel_pct"])
+        except (TypeError, ValueError):
+            raise ValueError("fuel_pct must be a number between 0 and 100")
+        if not 0 <= pct <= 100:
+            raise ValueError("fuel_pct must be between 0 and 100")
+        row = store.record_fuel(id, pct)
+        emit(request, "vehicle.fuel", {"vehicle_id": id, "fuel_pct": row["fuel_pct"]},
+             texts.vehicle_fuel(row["name"], row["fuel_pct"]), account)
         return row
 
     # ---- restrictions ----

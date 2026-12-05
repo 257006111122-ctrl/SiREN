@@ -41,6 +41,19 @@ member_status:
   Istirahat: {label: Istirahat, gloss: resting}
   Offline: {label: Offline, gloss: not reporting}
 
+# Risk class of an incident, set manually by the operator (docs/newFinding.md item 2).
+# Higher level = bigger escalation; UI colours rise Rendah -> Menengah -> Tinggi.
+incident_level:
+  Rendah: {label: Rendah, gloss: low risk, one team usually enough}
+  Menengah: {label: Menengah, gloss: medium risk}
+  Tinggi: {label: Tinggi, gloss: high risk, escalate immediately}
+
+dispatch_request_status:
+  pending: {label: "Menunggu komandan", gloss: proposed by the operator, awaiting the team komandan}
+  accepted: {label: Disetujui, gloss: komandan approved, assignments created}
+  rejected: {label: Ditolak, gloss: komandan refused, members stay Standby}
+  withdrawn: {label: Dicabut, gloss: operator cancelled the proposal}
+
 incident_status:
   Baru: {label: Baru, gloss: new, not dispatched yet}
   Dispatched: {label: Ditugaskan, gloss: crew assigned}
@@ -153,9 +166,18 @@ game:
   departure_delay_minutes: 1
   scene_minutes: 12
   consume_per_minute: 0.3   # tank level units drained per virtual minute at the scene
+  fuel_per_km:              # fuel % consumed per km driven (simulator odometer burn)
+    truck: 0.5
+    motorbike: 0.15
+    patrol_car: 0.25
   standby_jitter_deg: 0.004
   stale_skip_probability: 0.06   # skipped standby pings -> freshness goes stale/offline on its own
   restriction_report_probability: 0.02
+  auto_dispatch: true          # game mode runs the whole flow itself: verify -> propose -> komandan answers
+  verify_delay_minutes: 0.4    # the virtual operator verifies a fresh report this long after it arrives
+  approval_delay_minutes: 0.2  # the virtual komandan answers a pending request this long after it was proposed
+  approval_reject_probability: 0.15   # fraction of pending requests the virtual komandan refuses
+  reject_reasons: [cukup satu regu, regu sedang istirahat, kendaraan belum siap, lokasi belum jelas]
   incident_types: [Kebakaran ruko, Kebakaran lahan, Kebakaran dapur rumah, Kebakaran gedung, Evakuasi]
   street_names: [Jl. Pasar Cikurubuk, Jl. Cihideung, Jl. Sutisna Senjaya, Jl. Cikurubuk, Jl. Garuda]
   reporter_names: [Warga, Pelapor anonim, RT setempat]
@@ -199,11 +221,18 @@ water:
   refill_confirm: true          # "refill finished" resets to full only after confirm
   low_level_threshold: 1        # level <= this -> refill-first scoring (score = A + isi ulang + B)
 
+fuel:
+  low_threshold_pct: 20         # gauge turns red and dispatch warns below this percent
+
 dispatch:
   max_members_per_assignment: 12
+  # A report must be verified by the operator (POST /incidents/{id}/verify) before any
+  # crew can be sent to it — docs/newFinding.md item 1.
+  require_verification: true
   warn_cross_team: true
   warn_missing_vehicle: true
   warn_vehicle_in_use: true
+  warn_low_fuel: true
   warn_stale_gps: true
 
 reporter_link:

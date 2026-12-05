@@ -1,12 +1,18 @@
-# Documentation and prototype stay local (not tracked).
-docs/
+# Shareable docs are tracked; local working notes stay out.
+docs/blackbox.md
+docs/newFinding.md
+docs/newUI
+docs/reworkUI/*
+!docs/reworkUI/NOTES.md
+docs/siren-ui-rework/
 prototype/
-
+results/
 # Sandboxed installs and generated data (docs/rules.md §3).
 .sandbox/
 .venv/
 node_modules/
 __pycache__/
+*.egg-info/
 *.pyc
 .pytest_cache/
 .mypy_cache/

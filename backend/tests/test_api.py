@@ -58,6 +58,44 @@ def receive_until(ws, etype: str, limit: int = 12) -> dict:
     raise AssertionError(f"did not receive {etype}")
 
 
+# Dispatch is proposal -> komandan approval (docs/newFinding.md item 1).
+KOMANDAN = {"t1": "a.asep", "t2": "d.dede"}
+
+
+def propose(client: TestClient, ops: dict, iid: str, members: list[str],
+            vehicle_id: str | None = None, water_source_id: str | None = None):
+    return client.post(f"/incidents/{iid}/dispatch-requests", headers=ops,
+                       json={"members": members, "vehicle_id": vehicle_id,
+                             "water_source_id": water_source_id})
+
+
+def decide(client: TestClient, username: str, request_id: str, decision: str,
+           reason: str | None = None):
+    headers, _ = login(client, username)
+    return client.post(f"/dispatch-requests/{request_id}/decision", headers=headers,
+                       json={"decision": decision, "reason": reason})
+
+
+def approve_all(client: TestClient, requests: list[dict]) -> None:
+    """Let every involved team's komandan accept its proposal."""
+    for req in requests:
+        resp = decide(client, KOMANDAN[req["team_id"]], req["id"], "accepted")
+        assert resp.status_code == 200, resp.text
+
+
+def dispatch_incident(client: TestClient, ops: dict, members: list[str] = None,
+                      vehicle_id: str | None = "v1", water_source_id: str | None = None,
+                      lat: float = -7.102, lon: float = 107.77) -> str:
+    """Run the whole flow to completion and return the incident id."""
+    iid = client.post("/incidents", headers=ops,
+                      json={"type": "Kebakaran ruko", "lat": lat, "lon": lon}).json()["id"]
+    assert client.post(f"/incidents/{iid}/verify", headers=ops).status_code == 200
+    resp = propose(client, ops, iid, members or ["A"], vehicle_id, water_source_id)
+    assert resp.status_code == 201, resp.text
+    approve_all(client, resp.json()["requests"])
+    return iid
+
+
 # ---- auth ----
 
 def test_login_returns_token_and_role(env):
@@ -108,9 +146,54 @@ def test_member_add_delete_and_busy_guard(env):
     assert client.delete(f"/members/{mid}", headers=ops).status_code == 200
     assert client.get(f"/members/{mid}", headers=ops).status_code == 404
     iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77}, headers=ops).json()["id"]
-    client.post(f"/incidents/{iid}/assignments", json={"members": ["A"], "vehicle_id": "v1", "water_source_id": "w1"}, headers=ops)
+    client.post(f"/incidents/{iid}/verify", headers=ops)
+    approve_all(client, propose(client, ops, iid, ["A"], "v1", "w1").json()["requests"])
     assert client.delete("/members/A", headers=ops).status_code == 409
     assert store.member("A") is not None
+
+
+def test_vehicle_add_custom_name_and_delete(env):
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    off, _ = login(client, "a.asep")
+    created = client.post("/vehicles", json={"name": "Mobil Angkut Air", "vehicle_type": "patrol_car",
+                                             "team_id": "t1", "plate": "Z 1234 XY", "fuel_pct": 80}, headers=ops)
+    assert created.status_code == 201, created.text
+    row = created.json()
+    assert row["name"] == "Mobil Angkut Air" and row["fuel_pct"] == 80.0
+    assert row["id"] in [v["id"] for v in client.get("/vehicles").json()]
+    assert client.post("/vehicles", json={"name": "Tanpa jenis"}, headers=ops).status_code == 400
+    assert client.post("/vehicles", json={"name": "X", "vehicle_type": "helicopter"}, headers=ops).status_code == 400
+    assert client.post("/vehicles", json={"name": "X", "vehicle_type": "truck", "fuel_pct": 120}, headers=ops).status_code == 400
+    assert client.delete(f"/vehicles/{row['id']}", headers=off).status_code == 403
+    assert client.delete(f"/vehicles/{row['id']}", headers=ops).status_code == 200
+    assert client.get(f"/vehicles/{row['id']}", headers=ops).status_code == 404
+    assert row["id"] not in [v["id"] for v in client.get("/vehicles").json()]
+
+
+def test_vehicle_delete_busy_guard(env):
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    dispatch_incident(client, ops, ["A"], "v3")
+    assert client.delete("/vehicles/v3", headers=ops).status_code == 409
+    assert client.get("/vehicles/v3").json()["status"] == "Dispatched"
+
+
+def test_fuel_gauge_reporting_and_dispatch_warning(env):
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    off, _ = login(client, "a.asep")
+    assert client.post("/vehicles/v1/fuel", json={"fuel_pct": 42}, headers=off).json()["fuel_pct"] == 42.0
+    assert client.get("/vehicles/v1").json()["fuel_pct"] == 42.0
+    assert client.post("/vehicles/v1/fuel", json={}, headers=ops).status_code == 400
+    assert client.post("/vehicles/v1/fuel", json={"fuel_pct": 120}, headers=ops).status_code == 400
+    assert client.post("/vehicles/v1/fuel", json={"fuel_pct": "x"}, headers=ops).status_code == 400
+    assert client.post("/vehicles/v1/fuel", json={"fuel_pct": 10}, headers=off).status_code == 200
+    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77}, headers=ops).json()["id"]
+    client.post(f"/incidents/{iid}/verify", headers=ops)
+    resp = propose(client, ops, iid, ["A"], "v1")
+    assert resp.status_code == 201, resp.text
+    assert any("bensin" in w for w in resp.json()["warnings"])
 
 
 def test_config_put_requires_operator(env):
@@ -215,41 +298,122 @@ def test_reporter_link_expires(env):
 
 # ---- dispatch ----
 
-def test_dispatch_creates_assignments_route_eta_and_log(env):
+def test_dispatch_proposal_requires_a_verified_report(env):
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
+                      headers=ops).json()["id"]
+    resp = propose(client, ops, iid, ["A"], "v1")
+    assert resp.status_code == 409
+    assert "not verified" in resp.text
+    assert store.dispatch_requests(status="all") == []  # nothing queued behind the gate
+    assert store.member("A")["status"] == "Standby"
+
+
+def test_incident_verify_is_operator_only_and_single_stamp(env):
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    off, _ = login(client, "a.asep")
+    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
+                      headers=ops).json()["id"]
+    assert store.incident(iid)["verified_at"] is None
+    assert client.post(f"/incidents/{iid}/verify", headers=off).status_code == 403
+    first = client.post(f"/incidents/{iid}/verify", headers=ops)
+    assert first.status_code == 200 and first.json()["verified_at"]
+    # A second stamp is refused: one report gets one sign-off, one log entry.
+    second = client.post(f"/incidents/{iid}/verify", headers=ops)
+    assert second.status_code == 409
+    assert "already verified" in second.text
+    assert store.incident(iid)["verified_at"] == first.json()["verified_at"]
+    assert len([l for l in client.get("/log", headers=ops).json() if l["type"] == "incident.updated"]) == 1
+
+
+def test_incident_level_only_patch_still_emits_incident_updated(env):
+    """Dashboards read the level from incident.updated; a patch that leaves the status
+    alone must still reach the log and every open client."""
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
+                      headers=ops).json()["id"]
+    assert store.incident(iid)["level"] is None
+    assert client.patch(f"/incidents/{iid}", json={"level": "Tinggi"}, headers=ops).json()["level"] == "Tinggi"
+    assert client.patch(f"/incidents/{iid}", json={"level": "ekstrem"}, headers=ops).status_code == 400
+    assert store.incident(iid)["level"] == "Tinggi"
+    entries = [l for l in client.get("/log", headers=ops).json() if l["type"] == "incident.updated"]
+    assert len(entries) == 1 and "Tinggi" in entries[0]["text"]
+
+
+def test_dispatch_proposal_then_komandan_approval(env):
     client, store, hub, clock = env
     ops, _ = login(client, "operator")
     client.post("/vehicles/v1/water-level", json={"level": 4, "source": "operator"}, headers=ops)
     iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
                       headers=ops).json()["id"]
-    resp = client.post(f"/incidents/{iid}/assignments",
-                       json={"members": ["A", "B"], "vehicle_id": "v1", "water_source_id": "w1"},
-                       headers=ops)
+    client.post(f"/incidents/{iid}/verify", headers=ops)
+    resp = propose(client, ops, iid, ["A", "B"], "v1", "w1")
     assert resp.status_code == 201, resp.text
     body = resp.json()
-    assert len(body["assignments"]) == 2
-    assert {a["member_id"] for a in body["assignments"]} == {"A", "B"}
+    # The proposal itself moves nobody: crew, vehicle and incident stay put.
+    assert len(body["requests"]) == 1
+    assert body["requests"][0]["status"] == "pending"
+    assert body["requests"][0]["team_id"] == "t1"
+    assert store.assignments(iid) == []
+    assert store.member("A")["status"] == "Standby" and store.incident(iid)["status"] == "Baru"
+    assert store.vehicle("v1")["status"] == "Standby"
+    # The proposal carries a route preview without spending vehicle state.
     assert body["route"]["provider"] == "estimate"
     assert len(body["route"]["legs"]) == 2
     assert body["route"]["refill_minutes"] == 0.0
     assert body["route"]["total_minutes"] > 0
-    assert client.get("/vehicles/v1").json()["eta_minutes"] == pytest.approx(body["route"]["total_minutes"])
+
+    dec = decide(client, "a.asep", body["requests"][0]["id"], "accepted")
+    assert dec.status_code == 200, dec.text
+    assignments = dec.json()["assignments"]
+    assert len(assignments) == 2
+    assert {a["member_id"] for a in assignments} == {"A", "B"}
+    assert all(a["status"] == "Dispatched" for a in assignments)
+    assert all(a["request_id"] == body["requests"][0]["id"] for a in assignments)
+    assert {a["water_source_id"] for a in assignments} == {"w1"}
     assert client.get(f"/incidents/{iid}").json()["status"] == "Dispatched"
-    assert client.get("/members/A").json()["status"] == "Dispatched"
-    assert store.member("B")["status"] == "Dispatched"
-    assert any(l["type"] == "assignment.updated" and "Truk 1" in l["text"] for l in client.get("/log").json())
+    assert store.member("A")["status"] == "Dispatched" and store.member("B")["status"] == "Dispatched"
+    assert store.vehicle("v1")["status"] == "Dispatched"
+    assert client.get("/vehicles/v1").json()["eta_minutes"] == pytest.approx(dec.json()["route"]["total_minutes"])
+    assert client.get(f"/dispatch-requests?status=all&incident_id={iid}", headers=ops).json()[0]["status"] == "accepted"
+
+    log = client.get("/log", headers=ops).json()
+    assert any(l["type"] == "dispatch.requested" and "Regu 1" in l["text"] for l in log)
+    assert any(l["type"] == "dispatch.decided" for l in log)
+    assert any(l["type"] == "assignment.updated" and "Truk 1" in l["text"] for l in log)
 
 
 def test_dispatch_busy_member_is_rejected(env):
     client, store, hub, clock = env
     ops, _ = login(client, "operator")
-    i1 = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
-                     headers=ops).json()["id"]
+    i1 = dispatch_incident(client, ops, ["A"], "v1")
     i2 = client.post("/incidents", json={"type": "Kebakaran dapur", "lat": -7.13, "lon": 107.71},
                      headers=ops).json()["id"]
-    client.post(f"/incidents/{i1}/assignments", json={"members": ["A"], "vehicle_id": "v1"}, headers=ops)
-    resp = client.post(f"/incidents/{i2}/assignments", json={"members": ["A"]}, headers=ops)
+    client.post(f"/incidents/{i2}/verify", headers=ops)
+    resp = propose(client, ops, i2, ["A"])
     assert resp.status_code == 409
     assert "already dispatched" in resp.text
+    assert store.dispatch_requests(status="all", incident_id=i2) == []
+    assert store.assignments(i1)
+
+
+def test_dispatch_busy_guard_also_blocks_approval(env):
+    """The crew may have become busy on another incident while the proposal waited."""
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    i2 = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
+                     headers=ops).json()["id"]
+    client.post(f"/incidents/{i2}/verify", headers=ops)
+    req = propose(client, ops, i2, ["A", "B"], "v1").json()["requests"][0]
+    assert req["status"] == "pending"
+    dispatch_incident(client, ops, ["B"], "v2")  # B is taken by another call while the proposal waits
+    assert decide(client, "a.asep", req["id"], "accepted").status_code == 409
+    assert store.dispatch_request(req["id"])["status"] == "pending"  # stays answerable
+    assert store.assignments(i2) == []
+    assert store.member("A")["status"] == "Standby"
 
 
 def test_dispatch_warnings_are_advisory_not_blocking(env):
@@ -259,20 +423,75 @@ def test_dispatch_warnings_are_advisory_not_blocking(env):
     clock.advance(10)
     iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
                       headers=ops).json()["id"]
-    resp = client.post(f"/incidents/{iid}/assignments", json={"members": ["A", "D"]}, headers=ops)
+    client.post(f"/incidents/{iid}/verify", headers=ops)
+    resp = propose(client, ops, iid, ["A", "D"])
     assert resp.status_code == 201
     warnings = resp.json()["warnings"]
     assert any("kendaraan" in w for w in warnings)
     assert any("2 regu" in w for w in warnings)
     assert any("Posisi" in w for w in warnings)
+    # One request per involved team, so both komandans must answer.
+    assert {q["team_id"] for q in resp.json()["requests"]} == {"t1", "t2"}
+    assert store.assignments(iid) == []
+
+
+def test_komandan_rejection_keeps_everything_standby(env):
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
+                      headers=ops).json()["id"]
+    client.post(f"/incidents/{iid}/verify", headers=ops)
+    req = propose(client, ops, iid, ["A", "B"], "v1").json()["requests"][0]
+    dec = decide(client, "a.asep", req["id"], "rejected", "tangki masih kosong, tunggu isi ulang")
+    assert dec.status_code == 200
+    assert dec.json()["assignments"] == []
+    assert dec.json()["request"]["status"] == "rejected"
+    assert dec.json()["request"]["reason"] == "tangki masih kosong, tunggu isi ulang"
+    assert store.incident(iid)["status"] == "Baru"
+    assert store.member("A")["status"] == "Standby" and store.member("B")["status"] == "Standby"
+    assert store.vehicle("v1")["status"] == "Standby"
+    log = client.get("/log", headers=ops).json()
+    assert any(l["type"] == "dispatch.decided" and "tangki masih kosong" in l["text"] for l in log)
+    # A rejected request cannot be re-answered; the operator proposes again instead.
+    assert decide(client, "a.asep", req["id"], "accepted").status_code == 409
+
+
+def test_dispatch_decision_is_restricted_to_the_team_komandan(env):
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
+                      headers=ops).json()["id"]
+    client.post(f"/incidents/{iid}/verify", headers=ops)
+    req = propose(client, ops, iid, ["A", "D"]).json()["requests"][0]  # t1
+    assert decide(client, "b.budi", req["id"], "accepted").status_code == 403  # officer, not komandan
+    assert decide(client, "d.dede", req["id"], "accepted").status_code == 403  # komandan of another team
+    assert client.post(f"/dispatch-requests/{req['id']}/decision", headers=ops,
+                       json={"decision": "accepted"}).status_code == 403
+    assert store.dispatch_request(req["id"])["status"] == "pending"
+    assert store.assignments(iid) == []
+
+
+def test_operator_can_withdraw_a_pending_proposal(env):
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
+                      headers=ops).json()["id"]
+    client.post(f"/incidents/{iid}/verify", headers=ops)
+    req = propose(client, ops, iid, ["A"], "v1").json()["requests"][0]
+    resp = client.delete(f"/dispatch-requests/{req['id']}", headers=ops)
+    assert resp.status_code == 200
+    assert resp.json()["request"]["status"] == "withdrawn"
+    assert store.member("A")["status"] == "Standby"
+    assert store.assignments(iid) == []
+    assert decide(client, "a.asep", req["id"], "accepted").status_code == 409
+    assert any(l["type"] == "dispatch.withdrawn" for l in client.get("/log", headers=ops).json())
 
 
 def test_assignment_withdraw_returns_member_to_standby(env):
     client, store, hub, clock = env
     ops, _ = login(client, "operator")
-    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
-                      headers=ops).json()["id"]
-    asg = client.post(f"/incidents/{iid}/assignments", json={"members": ["A", "B"]}, headers=ops).json()["assignments"][0]
+    iid = dispatch_incident(client, ops, ["A", "B"], "v1")
+    asg = client.get(f"/incidents/{iid}").json()["assignments"][0]
     patched = client.patch(f"/assignments/{asg['id']}", json={"water_source_id": "w2"}, headers=ops)
     assert patched.json()["water_source_id"] == "w2"
     client.delete(f"/assignments/{asg['id']}", headers=ops)
@@ -290,9 +509,9 @@ def test_assignment_withdraw_returns_member_to_standby(env):
 def test_assignment_patch_and_delete_use_id_routes(env):
     client, store, hub, clock = env
     ops, _ = login(client, "operator")
-    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
-                      headers=ops).json()["id"]
-    asg = client.post(f"/incidents/{iid}/assignments", json={"members": ["C"]}, headers=ops).json()["assignments"][0]
+    iid = dispatch_incident(client, ops, ["C"], None)
+    asg = client.get(f"/incidents/{iid}").json()["assignments"][0]
+    assert asg["vehicle_id"] is None
     patched = client.patch(f"/assignments/{asg['id']}", json={"vehicle_id": "v2"}, headers=ops)
     assert patched.json()["vehicle_id"] == "v2"
     assert client.delete(f"/assignments/{asg['id']}", headers=ops).status_code == 200
@@ -382,9 +601,7 @@ def test_pump_estimate_broadcasts_estimate_reading(env):
     client, store, hub, clock = env
     off, _ = login(client, "a.asep")
     ops, _ = login(client, "operator")
-    iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
-                      headers=ops).json()["id"]
-    client.post(f"/incidents/{iid}/assignments", json={"members": ["A"], "vehicle_id": "v1"}, headers=ops)
+    dispatch_incident(client, ops, ["A"], "v1")
     client.patch("/members/A", json={"status": "EnRoute"}, headers=ops)
     client.patch("/members/A", json={"status": "OnScene"}, headers=ops)
     client.post("/vehicles/v1/water-level", json={"level": 4, "source": "operator"}, headers=ops)
@@ -453,7 +670,8 @@ def test_stats_today_counts_dispatches_and_refills(env):
     assert stats["incidents_active"] >= 1  # seeded I-27 is Baru
     iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
                       headers=ops).json()["id"]
-    client.post(f"/incidents/{iid}/assignments", json={"members": ["A"], "vehicle_id": "v1"}, headers=ops)
+    client.post(f"/incidents/{iid}/verify", headers=ops)
+    approve_all(client, propose(client, ops, iid, ["A"], "v1").json()["requests"])
     client.post("/vehicles/v1/water-level", json={"level": 1, "source": "officer"}, headers=off)
     client.post("/vehicles/v1/refill-done", json={"confirmed": True}, headers=off)
     stats = client.get("/stats/today").json()
@@ -525,6 +743,74 @@ def test_ws_broadcast_reaches_operator_on_dispatch(env):
         ws.receive_json()
         iid = client.post("/incidents", json={"type": "Kebakaran ruko", "lat": -7.102, "lon": 107.77},
                           headers=ops).json()["id"]
-        client.post(f"/incidents/{iid}/assignments", json={"members": ["A"], "vehicle_id": "v1"}, headers=ops)
+        client.post(f"/incidents/{iid}/verify", headers=ops)
+        req = propose(client, ops, iid, ["A"], "v1").json()["requests"][0]
+        assert receive_until(ws, "dispatch.requested")["payload"]["request"]["id"] == req["id"]
+        decide(client, "a.asep", req["id"], "accepted")
+        assert receive_until(ws, "dispatch.decided")["payload"]["request"]["status"] == "accepted"
         assert receive_until(ws, "assignment.updated")["payload"]["incident_id"] == iid
         assert receive_until(ws, "incident.updated")["payload"]["status"] == "Dispatched"
+
+
+def test_ws_vehicle_add_fuel_delete_reach_ops(env):
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    with client.websocket_connect("/ws?app=ops") as ws:
+        ws.send_json({"type": "snapshot.request", "payload": {}})
+        snap = ws.receive_json()
+        assert all("fuel_pct" in v for v in snap["payload"]["vehicles"])
+        row = client.post("/vehicles", json={"name": "Mobil Angkut Air", "vehicle_type": "patrol_car"},
+                          headers=ops).json()
+        assert receive_until(ws, "vehicle.updated")["payload"]["vehicle"]["name"] == "Mobil Angkut Air"
+        client.post("/vehicles/v1/fuel", json={"fuel_pct": 30}, headers=ops)
+        assert receive_until(ws, "vehicle.fuel")["payload"]["fuel_pct"] == 30.0
+        client.delete(f"/vehicles/{row['id']}", headers=ops)
+        assert receive_until(ws, "vehicle.updated")["payload"]["removed"] is True
+
+
+def test_reset_operations_clears_day_keeps_master_data(env):
+    client, store, hub, clock = env
+    ops, _ = login(client, "operator")
+    iid = dispatch_incident(client, ops, ["A"], "v1")
+    assert store.vehicle("v1")["status"] != "Standby"
+    assert store.dispatch_requests(status="pending") == []  # the accepted proposal is kept as history
+
+    resp = client.post("/reset-operations", headers=ops)
+    assert resp.status_code == 200, resp.text
+    cleared = resp.json()["cleared"]
+    assert cleared["incidents"] >= 1 and cleared["assignments"] >= 1
+
+    snap = client.get("/snapshot", headers=ops).json()
+    assert snap["incidents"] == [] and snap["assignments"] == [] and snap["dispatch_requests"] == []
+    assert snap["reporter_links"] == []
+    assert {v["status"] for v in snap["vehicles"]} == {"Standby"}
+    assert {m["status"] for m in snap["members"]} == {"Standby"}
+    assert len(client.get("/accounts", headers=ops).json()) >= 2  # accounts survive
+    assert snap["water_sources"] and snap["road_restrictions"]  # master data survives
+    assert [e["type"] for e in snap["event_log"]] == ["ops.reset"]
+    assert snap["stats_today"]["incidents_active"] == 0
+
+    again = client.post("/incidents", headers=ops, json={"type": "Evakuasi", "lat": -7.32, "lon": 108.2})
+    assert again.json()["id"] == "I-1"  # id sequence restarts after reset
+
+
+def test_reset_operations_requires_operator(env):
+    client, store, hub, clock = env
+    officer, _ = login(client, "a.asep")
+    resp = client.post("/reset-operations", headers=officer)
+    assert resp.status_code == 403
+
+
+def test_reset_does_not_reseed_demo_incidents(tmp_path):
+    # Reopening the SAME database after a reset must not resurrect the seed cases —
+    # only a brand-new database gets them (docs/siren.md §Operations reset).
+    db = tmp_path / "siren.sqlite"
+    app, store, hub = build_app(db_path=db, config_path=REPO_ROOT / "contracts" / "config.yaml",
+                                seed_dir=REPO_ROOT / "seed", routing_provider="estimate")
+    assert store.incidents("all")
+    store.reset_operations()
+    assert store.incidents("all") == []
+    app2, store2, hub2 = build_app(db_path=db, config_path=REPO_ROOT / "contracts" / "config.yaml",
+                                   seed_dir=REPO_ROOT / "seed", routing_provider="estimate")
+    assert store2.incidents("all") == []
+    assert len(store2.accounts()) >= 2 and store2.water_sources()  # master data intact

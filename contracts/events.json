@@ -61,6 +61,9 @@
         "description": {"type": ["string", "null"]},
         "reporter_name": {"type": ["string", "null"]},
         "status": {"type": "string"},
+        "level": {"type": ["string", "null"], "description": "Risk class set by the operator (config enum incident_level); null = not classified"},
+        "verified_at": {"type": ["string", "null"], "description": "Operator confirmation timestamp; dispatch is refused while null"},
+        "verified_by": {"type": ["string", "null"], "description": "Account id that signed the report off"},
         "location": {"$ref": "#/defs/position"},
         "created_at": {"type": "string", "format": "date-time"},
         "dispatched_at": {"type": ["string", "null"]},
@@ -80,7 +83,28 @@
         "vehicle_id": {"type": ["string", "null"]},
         "water_source_id": {"type": ["string", "null"]},
         "role": {"type": ["string", "null"]},
+        "request_id": {"type": ["string", "null"], "description": "dispatch_request the team komandan approved"},
         "status": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "dispatchRequest": {
+      "type": "object",
+      "required": ["id", "incident_id", "team_id", "status", "members", "requested_at"],
+      "properties": {
+        "id": {"type": "string"},
+        "incident_id": {"type": "string"},
+        "team_id": {"type": "string"},
+        "status": {"enum": ["pending", "accepted", "rejected", "withdrawn"]},
+        "members": {"type": "array", "items": {"type": "string"}},
+        "vehicle_id": {"type": ["string", "null"]},
+        "water_source_id": {"type": ["string", "null"]},
+        "requested_by": {"type": ["string", "null"], "description": "Account username of the proposing operator"},
+        "requested_at": {"type": "string", "format": "date-time"},
+        "decided_by": {"type": ["string", "null"], "description": "Account username that answered (komandan) or withdrew (operator)"},
+        "decided_member_id": {"type": ["string", "null"]},
+        "decided_at": {"type": ["string", "null"]},
+        "reason": {"type": ["string", "null"], "description": "Komandan's refusal reason, shown to the operator"}
       },
       "additionalProperties": false
     },
@@ -114,6 +138,7 @@
         "status": {"type": "string"},
         "position": {"type": ["object", "null"]},
         "eta_minutes": {"type": ["number", "null"]},
+        "fuel_pct": {"type": "number", "minimum": 0, "maximum": 100},
         "water_level": {"type": "integer", "minimum": 0, "maximum": 4},
         "water_level_source": {"enum": ["operator", "officer", "estimate"]},
         "water_level_confirmed_at": {"type": ["string", "null"]},
@@ -188,7 +213,7 @@
     },
     "snapshot": {
       "type": "object",
-      "required": ["server_ts", "config", "teams", "members", "vehicles", "water_sources", "incidents", "assignments", "road_restrictions", "stats_today"],
+      "required": ["server_ts", "config", "teams", "members", "vehicles", "water_sources", "incidents", "assignments", "dispatch_requests", "road_restrictions", "stats_today"],
       "properties": {
         "server_ts": {"type": "string", "format": "date-time"},
         "last_event_id": {"type": ["string", "null"]},
@@ -200,6 +225,7 @@
         "water_sources": {"type": "array", "items": {"$ref": "#/defs/waterSource"}},
         "incidents": {"type": "array", "items": {"$ref": "#/defs/incident"}},
         "assignments": {"type": "array", "items": {"$ref": "#/defs/assignment"}},
+        "dispatch_requests": {"type": "array", "items": {"$ref": "#/defs/dispatchRequest"}},
         "road_restrictions": {"type": "array", "items": {"$ref": "#/defs/roadRestriction"}},
         "position_pings": {"type": "array", "items": {"type": "object"}},
         "reporter_links": {"type": "array", "items": {"type": "object"}},
@@ -220,7 +246,19 @@
     },
     {
       "type": "assignment.updated",
-      "payload": {"type": "object", "required": ["incident_id", "assignments"], "properties": {"incident_id": {"type": "string"}, "assignments": {"type": "array", "items": {"$ref": "#/defs/assignment"}}, "vehicle_id": {"type": ["string", "null"]}, "water_source_id": {"type": ["string", "null"]}}, "additionalProperties": false}
+      "payload": {"type": "object", "required": ["incident_id", "assignments"], "properties": {"incident_id": {"type": "string"}, "assignments": {"type": "array", "items": {"$ref": "#/defs/assignment"}}, "vehicle_id": {"type": ["string", "null"]}, "water_source_id": {"type": ["string", "null"]}, "request_id": {"type": ["string", "null"], "description": "the dispatch request whose approval created these assignments"}}, "additionalProperties": false}
+    },
+    {
+      "type": "dispatch.requested",
+      "payload": {"type": "object", "required": ["request"], "properties": {"request": {"$ref": "#/defs/dispatchRequest"}}, "additionalProperties": false}
+    },
+    {
+      "type": "dispatch.decided",
+      "payload": {"type": "object", "required": ["request"], "properties": {"request": {"$ref": "#/defs/dispatchRequest"}}, "additionalProperties": false}
+    },
+    {
+      "type": "dispatch.withdrawn",
+      "payload": {"type": "object", "required": ["request"], "properties": {"request": {"$ref": "#/defs/dispatchRequest"}}, "additionalProperties": false}
     },
     {
       "type": "member.position",
@@ -233,6 +271,18 @@
     {
       "type": "vehicle.water_level",
       "payload": {"type": "object", "required": ["vehicle_id", "level", "source"], "properties": {"vehicle_id": {"type": "string"}, "level": {"type": "integer", "minimum": 0, "maximum": 4}, "source": {"enum": ["operator", "officer", "estimate"]}, "confirmed_at": {"type": ["string", "null"]}}, "additionalProperties": false}
+    },
+    {
+      "type": "vehicle.fuel",
+      "payload": {"type": "object", "required": ["vehicle_id", "fuel_pct"], "properties": {"vehicle_id": {"type": "string"}, "fuel_pct": {"type": "number", "minimum": 0, "maximum": 100}}, "additionalProperties": false}
+    },
+    {
+      "type": "vehicle.updated",
+      "payload": {"type": "object", "required": ["vehicle_id"], "properties": {"vehicle_id": {"type": "string"}, "name": {"type": ["string", "null"]}, "vehicle": {"$ref": "#/defs/vehicle"}, "removed": {"type": "boolean"}}, "additionalProperties": false}
+    },
+    {
+      "type": "team.updated",
+      "payload": {"type": "object", "required": ["team_id"], "properties": {"team_id": {"type": "string"}, "team": {"type": ["object", "null"]}, "removed": {"type": "boolean"}}, "additionalProperties": false}
     },
     {
       "type": "restriction.reported",
@@ -252,11 +302,15 @@
     },
     {
       "type": "member.updated",
-      "payload": {"type": "object", "required": ["member_id"], "properties": {"member_id": {"type": "string"}, "name": {"type": ["string", "null"]}, "removed": {"type": "boolean"}}, "additionalProperties": false}
+      "payload": {"type": "object", "required": ["member_id"], "properties": {"member_id": {"type": "string"}, "name": {"type": ["string", "null"]}, "member": {"$ref": "#/defs/member"}, "removed": {"type": "boolean"}}, "additionalProperties": false}
     },
     {
       "type": "config.updated",
       "payload": {"type": "object", "required": ["key", "value"], "properties": {"key": {"type": "string"}, "value": {}}, "additionalProperties": false}
+    },
+    {
+      "type": "ops.reset",
+      "payload": {"type": "object", "required": ["cleared"], "properties": {"cleared": {"type": "object", "required": ["incidents", "assignments", "dispatch_requests", "reporter_links", "events"], "properties": {"incidents": {"type": "integer"}, "assignments": {"type": "integer"}, "dispatch_requests": {"type": "integer"}, "reporter_links": {"type": "integer"}, "events": {"type": "integer"}}}}, "additionalProperties": false}
     }
   ],
   "client_events": [

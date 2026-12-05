@@ -129,6 +129,12 @@ class Config:
     def next_action_label(self, status: str) -> str | None:
         return self.get(f"transitions.next_action_label.{status}")
 
+    # ---- incident risk tiers ----
+
+    def incident_levels(self) -> list[str]:
+        """Risk tiers of an incident, assigned by the operator (never derived from type)."""
+        return self.enum_values("incident_level")
+
     # ---- water levels ----
 
     def levels(self) -> list[int]:

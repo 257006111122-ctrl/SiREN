@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS vehicle (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, plate TEXT, vehicle_type TEXT NOT NULL,
   profile_id TEXT, team_id TEXT, pump_flow_lpm REAL, tank_capacity_l REAL,
   status TEXT NOT NULL DEFAULT 'Standby', lat REAL, lon REAL, eta_minutes REAL,
+  fuel_pct REAL NOT NULL DEFAULT 100 CHECK (fuel_pct BETWEEN 0 AND 100),
   updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS account (
@@ -82,13 +83,21 @@ CREATE TABLE IF NOT EXISTS road_restriction (
 CREATE TABLE IF NOT EXISTS incident (
   id TEXT PRIMARY KEY, type TEXT NOT NULL, address TEXT, description TEXT,
   reporter_name TEXT, reporter_account_id TEXT, reporter_link_id TEXT,
-  status TEXT NOT NULL DEFAULT 'Baru', lat REAL NOT NULL, lon REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'Baru', level TEXT, verified_at TEXT, verified_by TEXT,
+  lat REAL NOT NULL, lon REAL NOT NULL,
   created_at TEXT NOT NULL, dispatched_at TEXT, arrived_at TEXT, finished_at TEXT,
   cancelled_at TEXT
 );
+CREATE TABLE IF NOT EXISTS dispatch_request (
+  id TEXT PRIMARY KEY, incident_id TEXT NOT NULL, team_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', members TEXT NOT NULL DEFAULT '[]',
+  vehicle_id TEXT, water_source_id TEXT, requested_by TEXT, requested_at TEXT NOT NULL,
+  decided_by TEXT, decided_member_id TEXT, decided_at TEXT, reason TEXT,
+  CHECK (status <> '')
+);
 CREATE TABLE IF NOT EXISTS assignment (
   id TEXT PRIMARY KEY, incident_id TEXT NOT NULL, member_id TEXT NOT NULL,
-  vehicle_id TEXT, water_source_id TEXT, role TEXT,
+  vehicle_id TEXT, water_source_id TEXT, role TEXT, request_id TEXT,
   status TEXT NOT NULL DEFAULT 'Dispatched', created_at TEXT NOT NULL, updated_at TEXT,
   UNIQUE (incident_id, member_id)
 );
@@ -119,6 +128,8 @@ CREATE INDEX IF NOT EXISTS member_status_idx ON member(status);
 CREATE INDEX IF NOT EXISTS incident_status_idx ON incident(status);
 CREATE INDEX IF NOT EXISTS incident_created_idx ON incident(created_at DESC);
 CREATE INDEX IF NOT EXISTS assignment_incident_idx ON assignment(incident_id);
+CREATE INDEX IF NOT EXISTS dispatch_request_status_idx ON dispatch_request(status);
+CREATE INDEX IF NOT EXISTS dispatch_request_incident_idx ON dispatch_request(incident_id, requested_at DESC);
 CREATE INDEX IF NOT EXISTS restriction_status_idx ON road_restriction(status);
 CREATE INDEX IF NOT EXISTS water_source_status_idx ON water_source(status);
 CREATE INDEX IF NOT EXISTS water_reading_vehicle_idx ON water_level_reading(vehicle_id, recorded_at DESC);
@@ -133,12 +144,17 @@ ACTIVE_INCIDENT_STATUSES = ("Baru", "Dispatched", "EnRoute", "OnScene", "Returni
 _MEMBER_KEYS = ("id", "name", "role", "team_id", "vehicle_id", "status", "freshness",
                 "position", "position_age_seconds", "updated_at")
 _VEHICLE_KEYS = ("id", "name", "plate", "vehicle_type", "profile_id", "team_id", "status",
-                 "position", "eta_minutes", "water_level", "water_level_source",
+                 "position", "eta_minutes", "fuel_pct", "water_level", "water_level_source",
                  "water_level_confirmed_at", "estimated", "km_today", "pump_flow_lpm")
-_INCIDENT_KEYS = ("id", "type", "address", "description", "reporter_name", "status",
-                  "created_at", "dispatched_at", "arrived_at", "finished_at", "cancelled_at")
+_INCIDENT_KEYS = ("id", "type", "address", "description", "reporter_name", "status", "level",
+                  "verified_at", "verified_by", "created_at", "dispatched_at", "arrived_at",
+                  "finished_at", "cancelled_at")
 _WATER_KEYS = ("id", "name", "type", "status", "capacity_note", "notes", "updated_at")
-_ASSIGNMENT_KEYS = ("id", "incident_id", "member_id", "vehicle_id", "water_source_id", "role", "status")
+_ASSIGNMENT_KEYS = ("id", "incident_id", "member_id", "vehicle_id", "water_source_id", "role",
+                    "request_id", "status")
+_REQUEST_KEYS = ("id", "incident_id", "team_id", "status", "members", "vehicle_id",
+                 "water_source_id", "requested_by", "requested_at", "decided_by",
+                 "decided_member_id", "decided_at", "reason")
 _RESTRICTION_KEYS = ("id", "kind", "geometry", "reason", "affected_vehicle_type", "status",
                      "reported_by", "reported_at", "verified_at", "expires_at", "note", "photo_url")
 
@@ -149,6 +165,32 @@ def _loads(text: str) -> Any:
 
 def _pick(row: dict, keys: tuple[str, ...]) -> dict:
     return {key: row.get(key) for key in keys}
+
+
+def _username(store: "Store", account_id: str | None) -> str | None:
+    if not account_id:
+        return None
+    account = store._row("SELECT username FROM account WHERE id = ?", (account_id,))
+    return account["username"] if account else None
+
+
+def _member_name(store: "Store", member_id: str | None) -> str | None:
+    if not member_id:
+        return None
+    member = store._row("SELECT name FROM member WHERE id = ?", (member_id,))
+    return member["name"] if member else None
+
+
+def _dispatch_request_view(store: "Store", row: dict) -> dict:
+    """Raw row -> contract shape: `members` parsed, actor ids replaced by display names
+    (who requested, who answered) so the UI and the text log need no extra joins."""
+    row["members"] = _loads(row["members"])
+    row["requested_by"] = _username(store, row.get("requested_by"))
+    if row.get("decided_member_id"):
+        row["decided_by"] = _member_name(store, row["decided_member_id"])
+    else:
+        row["decided_by"] = _username(store, row.get("decided_by"))
+    return row
 
 
 def _sha256(password: str) -> str:
@@ -229,6 +271,10 @@ class Conflict(Exception):
     """State conflict: duplicate member on an incident, refill without confirmation."""
 
 
+class StateConflict(Conflict):
+    """The request has already been answered or cancelled — HTTP 409 (contracts/openapi.yaml)."""
+
+
 class LinkError(Exception):
     """Reporter link missing, expired, or already used (HTTP 410)."""
 
@@ -256,17 +302,65 @@ class Store:
         self._lock = threading.RLock()
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        # Pi perf: DELETE-mode journal fsyncs every commit; at game speeds the sim
+        # commits tens of writes per second and kernel writeback dominates CPU.
+        # WAL + synchronous=NORMAL keeps commits in-process (durability stays
+        # crash-safe via WAL replay; fsync only at checkpoint).
+        self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn.execute("PRAGMA synchronous = NORMAL")
         self.event_buffer_limit = event_buffer_limit
         self.event_buffer: list[dict[str, Any]] = []
         self.last_event_id: str | None = None
+        self._batch_depth = 0
+
+    def _commit(self) -> None:
+        """Commit unless a write_batch is open; tick batching collapses a tick's many
+        small writes into one commit and frees the lock between ticks for snapshots."""
+        if self._batch_depth == 0:
+            self.conn.commit()
+
+    def write_batch(self):
+        """Context manager (same thread): hold the lock and defer commits until exit."""
+        class _Batch:
+            def __enter__(inner):
+                self._lock.acquire()
+                self._batch_depth += 1
+                return inner
+
+            def __exit__(inner, *exc):
+                self._batch_depth -= 1
+                if self._batch_depth == 0:
+                    self.conn.commit()
+                self._lock.release()
+                return False
+
+        return _Batch()
 
     # ---- lifecycle ----
 
     def init_schema(self) -> None:
-        """Create tables/indexes from SCHEMA_SQL."""
+        """Create tables/indexes from SCHEMA_SQL, then patch columns added after a dev
+        database was created. SQLite has no ALTER TABLE ADD COLUMN IF NOT EXISTS, so each
+        column is probed via PRAGMA; keep the list in sync with contracts/db.sql."""
+        # fuel_pct keeps its 0-100 bound at the application layer (API validation +
+        # record_fuel clamp): SQLite cannot add a CHECK on ALTER.
+        added = {"vehicle": [("fuel_pct", "REAL NOT NULL DEFAULT 100")],
+                 "incident": [("level", "TEXT"), ("verified_at", "TEXT"), ("verified_by", "TEXT")],
+                 "assignment": [("request_id", "TEXT")]}
         with self._lock:
             self.conn.executescript(SCHEMA_SQL)
-            self.conn.commit()
+            # Dev databases created before the fuel gauge exist without the column;
+            # SQLite cannot add a CHECK on ALTER, so the 0-100 bound lives at the
+            # application layer (API validation + record_fuel clamp).
+            for table, columns in added.items():
+                existing = {row["name"] for row in
+                            self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if not existing:
+                    continue  # table missing entirely — SCHEMA_SQL creates it whole
+                for name, decl in columns:
+                    if name not in existing:
+                        self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+            self._commit()
 
     def load_seed(self, seed_dir: Path) -> dict[str, int]:
         """Load seed/*.json (station, teams, accounts, vehicle profiles, vehicles,
@@ -318,7 +412,8 @@ class Store:
                 "vehicle_type": v["vehicle_type"], "profile_id": v.get("profile_id"),
                 "team_id": v.get("team_id"), "pump_flow_lpm": v.get("pump_flow_lpm"),
                 "tank_capacity_l": v.get("tank_capacity_l"), "status": v.get("status", "Standby"),
-                "lat": v.get("lat"), "lon": v.get("lon"), "eta_minutes": None, "updated_at": None})
+                "lat": v.get("lat"), "lon": v.get("lon"), "eta_minutes": None,
+                "fuel_pct": float(v.get("fuel_pct", 100)), "updated_at": None})
             counts["vehicles"] += 1
 
         for m in seed("members") or []:
@@ -362,29 +457,42 @@ class Store:
                 "expires_at": r.get("expires_at"), "note": r.get("note"), "photo_url": r.get("photo_url")})
             counts["road_restrictions"] += 1
 
-        for inc in seed("incidents") or []:
-            if present("incident", inc["id"]):
-                continue
-            self._insert("incident", {
-                "id": inc["id"], "type": inc["type"], "address": inc.get("address"),
-                "description": inc.get("description"), "reporter_name": inc.get("reporter_name"),
-                "reporter_account_id": inc.get("reporter_account_id"),
-                "reporter_link_id": inc.get("reporter_link_id"), "status": inc.get("status", "Baru"),
-                "lat": inc["lat"], "lon": inc["lon"], "created_at": inc.get("created_at") or now,
-                "dispatched_at": inc.get("dispatched_at"), "arrived_at": inc.get("arrived_at"),
-                "finished_at": inc.get("finished_at") or (now if inc.get("status") == "Selesai" else None),
-                "cancelled_at": inc.get("cancelled_at") or (now if inc.get("status") == "Dibatalkan" else None)})
-            for a in inc.get("assignments") or []:
-                if self._row("SELECT id FROM assignment WHERE incident_id = ? AND member_id = ?",
-                             (inc["id"], a["member_id"])) is not None:
+        # Demo incidents are seeded ONCE per database. reset_operations clears them
+        # but the config_key marker survives (config_key is master data, not
+        # operational), so a fresh day does not resurrect yesterday's demo cases.
+        if self._row("SELECT value FROM config_key WHERE key = ?", ("seed.incidents_loaded",)) is None:
+            for inc in seed("incidents") or []:
+                if present("incident", inc["id"]):
                     continue
-                self._insert("assignment", {
-                    "id": new_id("asg"), "incident_id": inc["id"], "member_id": a["member_id"],
-                    "vehicle_id": a.get("vehicle_id"), "water_source_id": a.get("water_source_id"),
-                    "role": a.get("role"), "status": a.get("status", "Dispatched"),
-                    "created_at": now, "updated_at": None})
-                counts["assignments"] += 1
-            counts["incidents"] += 1
+                self._insert("incident", {
+                    "id": inc["id"], "type": inc["type"], "address": inc.get("address"),
+                    "description": inc.get("description"), "reporter_name": inc.get("reporter_name"),
+                    "reporter_account_id": inc.get("reporter_account_id"),
+                    "reporter_link_id": inc.get("reporter_link_id"), "status": inc.get("status", "Baru"),
+                    "level": inc.get("level"),
+                    # A seeded report is treated as verified unless it is still 'Baru':
+                    # I-27 stays unverified so the operator verify step is visible.
+                    "verified_at": inc.get("verified_at") or (now if inc.get("status", "Baru") != "Baru" else None),
+                    "verified_by": inc.get("verified_by"),
+                    "lat": inc["lat"], "lon": inc["lon"], "created_at": inc.get("created_at") or now,
+                    "dispatched_at": inc.get("dispatched_at"), "arrived_at": inc.get("arrived_at"),
+                    "finished_at": inc.get("finished_at") or (now if inc.get("status") == "Selesai" else None),
+                    "cancelled_at": inc.get("cancelled_at") or (now if inc.get("status") == "Dibatalkan" else None)})
+                for a in inc.get("assignments") or []:
+                    if self._row("SELECT id FROM assignment WHERE incident_id = ? AND member_id = ?",
+                                 (inc["id"], a["member_id"])) is not None:
+                        continue
+                    self._insert("assignment", {
+                        "id": new_id("asg"), "incident_id": inc["id"], "member_id": a["member_id"],
+                        "vehicle_id": a.get("vehicle_id"), "water_source_id": a.get("water_source_id"),
+                        "role": a.get("role"), "status": a.get("status", "Dispatched"),
+                        "created_at": now, "updated_at": None})
+                    counts["assignments"] += 1
+                counts["incidents"] += 1
+            self.conn.execute("INSERT OR REPLACE INTO config_key (key, value, updated_at) VALUES (?, ?, ?)",
+                              ("seed.incidents_loaded", "1", now))
+            with self._lock:
+                self._commit()
 
         return counts
 
@@ -434,7 +542,7 @@ class Store:
                     " ON CONFLICT (key) DO UPDATE SET value = excluded.value,"
                     " updated_at = excluded.updated_at",
                     (key, json.dumps(value), now))
-            self.conn.commit()
+            self._commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -462,7 +570,7 @@ class Store:
         placeholders = ", ".join("?" for _ in data)
         with self._lock:
             self.conn.execute(f'INSERT INTO "{table}" ({cols}) VALUES ({placeholders})', tuple(data.values()))
-            self.conn.commit()
+            self._commit()
 
     def _update(self, table: str, id_: str, data: dict) -> dict:
         """Update given columns and return the new row. Raises NotFound if absent."""
@@ -470,7 +578,7 @@ class Store:
             if data:
                 sets = ", ".join(f'"{k}" = ?' for k in data)
                 self.conn.execute(f'UPDATE "{table}" SET {sets} WHERE id = ?', (*data.values(), id_))
-                self.conn.commit()
+                self._commit()
             row = self._row(f'SELECT * FROM "{table}" WHERE id = ?', (id_,))
         if row is None:
             raise NotFound(f"{table} {id_} not found")
@@ -488,6 +596,9 @@ class Store:
 
     def teams(self) -> list[dict]:
         return self._rows("SELECT * FROM team ORDER BY display_order, id")
+
+    def team(self, id_: str) -> dict | None:
+        return self._row("SELECT * FROM team WHERE id = ?", (id_,))
 
     def create_team(self, data: dict) -> dict:
         id_ = data.get("id") or new_id("team")
@@ -573,7 +684,7 @@ class Store:
             "team_id": data.get("team_id"), "pump_flow_lpm": data.get("pump_flow_lpm"),
             "tank_capacity_l": data.get("tank_capacity_l"), "status": data.get("status", "Standby"),
             "lat": data.get("lat"), "lon": data.get("lon"), "eta_minutes": data.get("eta_minutes"),
-            "updated_at": data.get("updated_at")})
+            "fuel_pct": float(data.get("fuel_pct", 100)), "updated_at": data.get("updated_at")})
         return self.vehicle(id_)
 
     def update_vehicle(self, id_: str, data: dict) -> dict:
@@ -583,6 +694,24 @@ class Store:
     def set_vehicle_status(self, vehicle_id: str, status: str) -> dict:
         """Store-level write; the transition is validated by the caller."""
         return self.update_vehicle(vehicle_id, {"status": status, "updated_at": self.now_iso()})
+
+    def record_fuel(self, vehicle_id: str, fuel_pct: float) -> dict:
+        """Set the fuel gauge (percent, clamped to 0-100) and return the vehicle row."""
+        pct = max(0.0, min(100.0, float(fuel_pct)))
+        return self.update_vehicle(vehicle_id, {"fuel_pct": pct, "updated_at": self.now_iso()})
+
+    def delete_vehicle(self, id_: str) -> dict:
+        """Hard delete (the DB GUI removes vehicles): detached references mirror the
+        PostgreSQL ON DELETE behaviour — members/assignments lose the vehicle,
+        water readings are removed with it."""
+        row = self.vehicle(id_)
+        with self._lock:
+            self.conn.execute("UPDATE member SET vehicle_id = NULL WHERE vehicle_id = ?", (id_,))
+            self.conn.execute("UPDATE assignment SET vehicle_id = NULL WHERE vehicle_id = ?", (id_,))
+            self.conn.execute("DELETE FROM water_level_reading WHERE vehicle_id = ?", (id_,))
+            self.conn.execute("DELETE FROM vehicle WHERE id = ?", (id_,))
+            self._commit()
+        return row
 
     def water_sources(self, status: str = "all") -> list[dict]:
         """Rows with `access_points` merged in."""
@@ -716,6 +845,8 @@ class Store:
             "description": data.get("description"), "reporter_name": data.get("reporter_name"),
             "reporter_account_id": data.get("reporter_account_id"),
             "reporter_link_id": data.get("reporter_link_id"), "status": data.get("status", "Baru"),
+            "level": data.get("level"), "verified_at": data.get("verified_at"),
+            "verified_by": data.get("verified_by"),
             "lat": data["lat"], "lon": data["lon"], "created_at": data.get("created_at") or self.now_iso(),
             "dispatched_at": None, "arrived_at": None, "finished_at": None, "cancelled_at": None})
         return self.incident(id_)
@@ -746,8 +877,13 @@ class Store:
         vehicle_id: str | None = None,
         water_source_id: str | None = None,
         roles: dict[str, str] | None = None,
+        request_id: str | None = None,
+        created_at: str | None = None,
     ) -> list[dict]:
-        """One row per member (siren.md §5.5). Duplicate (incident, member) raises Conflict."""
+        """One row per member (siren.md §5.5). Duplicate (incident, member) raises Conflict.
+        `request_id` links the rows to the dispatch_request a komandan approved;
+        `created_at` starts the crew timeline (defaults to now), so an approval minutes
+        after the proposal does not reset the departure countdown."""
         if self._row("SELECT id FROM incident WHERE id = ?", (incident_id,)) is None:
             raise NotFound(f"incident {incident_id} not found")
         existing = {a["member_id"] for a in self.assignments(incident_id)}
@@ -758,13 +894,13 @@ class Store:
             seen.add(member_id)
             if self._row("SELECT id FROM member WHERE id = ?", (member_id,)) is None:
                 raise NotFound(f"member {member_id} not found")
-        now = self.now_iso()
+        now = created_at or self.now_iso()
         ids = [new_id("asg") for _ in member_ids]
         for id_, member_id in zip(ids, member_ids):
             self._insert("assignment", {
                 "id": id_, "incident_id": incident_id, "member_id": member_id, "vehicle_id": vehicle_id,
                 "water_source_id": water_source_id, "role": (roles or {}).get(member_id),
-                "status": "Dispatched", "created_at": now, "updated_at": None})
+                "request_id": request_id, "status": "Dispatched", "created_at": now, "updated_at": None})
         return [self.assignment(id_) for id_ in ids]
 
     def update_assignment(self, id_: str, data: dict) -> dict:
@@ -774,6 +910,78 @@ class Store:
     def withdraw_assignment(self, id_: str) -> dict:
         """status -> 'Withdrawn'. Member duty status is set by the caller (siren.state)."""
         return self.update_assignment(id_, {"status": "Withdrawn", "updated_at": self.now_iso()})
+
+    # ---- dispatch requests ----
+
+    def komandan(self, team_id: str) -> dict | None:
+        """The team's commander (role 'komandan'), if one exists."""
+        return self._row("SELECT * FROM member WHERE team_id = ? AND role = 'komandan'"
+                         " ORDER BY id LIMIT 1", (team_id,))
+
+    def dispatch_requests(self, status: str = "all", incident_id: str | None = None) -> list[dict]:
+        """Proposals from the operator to a team's komandan, newest first.
+        status: 'pending' | 'accepted' | 'rejected' | 'withdrawn' | 'all'."""
+        sql = "SELECT * FROM dispatch_request"
+        conds: list[str] = []
+        params: list[Any] = []
+        if status != "all":
+            conds.append("status = ?")
+            params.append(status)
+        if incident_id is not None:
+            conds.append("incident_id = ?")
+            params.append(incident_id)
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        sql += " ORDER BY requested_at DESC, rowid"
+        return [
+            _pick(_dispatch_request_view(self, row), _REQUEST_KEYS)
+            for row in self._rows(sql, tuple(params))
+        ]
+
+    def dispatch_request(self, id_: str) -> dict:
+        row = self._row("SELECT * FROM dispatch_request WHERE id = ?", (id_,))
+        if row is None:
+            raise NotFound(f"dispatch request {id_} not found")
+        return _pick(_dispatch_request_view(self, row), _REQUEST_KEYS)
+
+    def create_dispatch_request(self, data: dict) -> dict:
+        """Insert a pending proposal; the team komandan answers it (siren.dispatch)."""
+        if self._row("SELECT id FROM incident WHERE id = ?", (data["incident_id"],)) is None:
+            raise NotFound(f"incident {data['incident_id']} not found")
+        if self._row("SELECT id FROM team WHERE id = ?", (data["team_id"],)) is None:
+            raise NotFound(f"team {data['team_id']} not found")
+        id_ = new_id("req")
+        self._insert("dispatch_request", {
+            "id": id_, "incident_id": data["incident_id"], "team_id": data["team_id"],
+            "status": "pending", "members": json.dumps(data.get("members") or []),
+            "vehicle_id": data.get("vehicle_id"), "water_source_id": data.get("water_source_id"),
+            "requested_by": data.get("requested_by"),
+            "requested_at": data.get("requested_at") or self.now_iso(),
+            "decided_by": None, "decided_member_id": None, "decided_at": None, "reason": None})
+        return self.dispatch_request(id_)
+
+    def decide_dispatch_request(
+        self, id_: str, decision: str, decided_by_account: str | None,
+        decided_member_id: str | None = None, reason: str | None = None,
+    ) -> dict:
+        """pending -> accepted/rejected. A second decision raises Conflict."""
+        if decision not in ("accepted", "rejected"):
+            raise ValueError(f"invalid decision {decision!r}")
+        if self._row("SELECT id FROM dispatch_request WHERE id = ?", (id_,)) is None:
+            raise NotFound(f"dispatch request {id_} not found")
+        self._update("dispatch_request", id_, {
+            "status": decision, "decided_by": decided_by_account,
+            "decided_member_id": decided_member_id, "decided_at": self.now_iso(),
+            "reason": reason})
+        return self.dispatch_request(id_)
+
+    def withdraw_dispatch_request(self, id_: str, by_account: str | None) -> dict:
+        """pending -> withdrawn (the operator cancels their own proposal)."""
+        if self._row("SELECT id FROM dispatch_request WHERE id = ?", (id_,)) is None:
+            raise NotFound(f"dispatch request {id_} not found")
+        self._update("dispatch_request", id_, {
+            "status": "withdrawn", "decided_by": by_account, "decided_at": self.now_iso()})
+        return self.dispatch_request(id_)
 
     def member_for_incident(self, incident_id: str) -> list[dict]:
         rows = self._rows("SELECT m.* FROM assignment a JOIN member m ON m.id = a.member_id"
@@ -849,7 +1057,7 @@ class Store:
         cutoff = now_iso(self._now() - timedelta(days=days))
         with self._lock:
             cur = self.conn.execute("DELETE FROM position_ping WHERE received_at < ?", (cutoff,))
-            self.conn.commit()
+            self._commit()
         return cur.rowcount
 
     # ---- restrictions ----
@@ -951,7 +1159,7 @@ class Store:
         if row["expires_at"] <= now:
             with self._lock:
                 self.conn.execute("UPDATE reporter_link SET status = 'expired' WHERE token = ?", (token,))
-                self.conn.commit()
+                self._commit()
             raise LinkError("reporter link expired")
         if row["status"] != "pending":
             raise LinkError(f"reporter link already {row['status']}")
@@ -959,7 +1167,7 @@ class Store:
             self.conn.execute(
                 "UPDATE reporter_link SET status = 'received', used_at = ?, lat = ?, lon = ?, accuracy_m = ?"
                 " WHERE token = ?", (now, lat, lon, accuracy_m, token))
-            self.conn.commit()
+            self._commit()
         data: dict[str, Any] = {"lat": lat, "lon": lon, "reporter_link_id": token}
         if name is not None:
             data["reporter_name"] = name
@@ -1028,7 +1236,7 @@ class Store:
         row = self.account(id_)
         with self._lock:
             self.conn.execute("DELETE FROM account WHERE id = ?", (id_,))
-            self.conn.commit()
+            self._commit()
         return row
 
     def delete_member(self, id_: str) -> dict:
@@ -1037,7 +1245,7 @@ class Store:
             raise NotFound(f"member {id_} not found")
         with self._lock:
             self.conn.execute("DELETE FROM member WHERE id = ?", (id_,))
-            self.conn.commit()
+            self._commit()
         return row
 
     # ---- log & WS buffer ----
@@ -1119,6 +1327,40 @@ class Store:
                 "km_total": sum(km_per_vehicle.values()), "km_per_vehicle": km_per_vehicle,
                 "refills": self.refills_today(date), "avg_response_minutes": avg, "weather": weather}
 
+    def reset_operations(self) -> dict:
+        """Surgical daily reset (docs/siren.md §Operations reset): clear the operational
+        day — incidents, assignments, dispatch requests, reporter links and the event log
+        are deleted (WS buffer too) and members/vehicles go back to Standby. Accounts,
+        crews, vehicles and profiles, water sources, road restrictions and position pings
+        stay: a new day runs with the same brigade. Offline stays Offline (device not
+        reporting).
+
+        Incident ids restart from I-1 afterwards — create_incident continues from the
+        highest existing number, which is empty again. The seed.incidents_loaded marker
+        survives, so a restart does not re-seed demo incidents. Callers should archive
+        the DB first if the day's history must survive. Returns cleared row counts.
+        """
+        with self._lock:
+            counts = {
+                "incidents": self.conn.execute("SELECT COUNT(*) FROM incident").fetchone()[0],
+                "assignments": self.conn.execute("SELECT COUNT(*) FROM assignment").fetchone()[0],
+                "dispatch_requests": self.conn.execute("SELECT COUNT(*) FROM dispatch_request").fetchone()[0],
+                "reporter_links": self.conn.execute("SELECT COUNT(*) FROM reporter_link").fetchone()[0],
+                "events": self.conn.execute("SELECT COUNT(*) FROM event_log").fetchone()[0],
+            }
+            self.conn.execute("DELETE FROM assignment")
+            self.conn.execute("DELETE FROM dispatch_request")
+            self.conn.execute("DELETE FROM incident")
+            self.conn.execute("DELETE FROM reporter_link")
+            self.conn.execute("DELETE FROM event_log")
+            self.conn.execute("UPDATE member SET status = 'Standby' WHERE status != 'Offline'")
+            self.conn.execute("UPDATE vehicle SET status = 'Standby' WHERE status != 'Offline'")
+            self._commit()
+            self.event_buffer = []
+            self.last_event_id = None
+            self._event_seq = 0
+        return counts
+
     def snapshot(self) -> dict:
         """Full snapshot per contracts/events.json $defs.snapshot: config dump, stations,
         teams, members, vehicles, water_sources, incidents, assignments, road_restrictions,
@@ -1145,6 +1387,7 @@ class Store:
             "water_sources": water_sources,
             "incidents": incidents,
             "assignments": [_pick(a, _ASSIGNMENT_KEYS) for a in self.assignments()],
+            "dispatch_requests": self.dispatch_requests(),
             "road_restrictions": [_pick(r, _RESTRICTION_KEYS) for r in self.restrictions("all")],
             "reporter_links": self.reporter_links(),
             "event_log": [_log_entry(self, row) for row in self.event_log(50)],

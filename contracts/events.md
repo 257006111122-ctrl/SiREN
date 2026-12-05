@@ -25,15 +25,23 @@ Every event, both directions:
 | Type | When it fires | Payload |
 | --- | --- | --- |
 | `incident.created` | incident created (operator form or reporter link received) | full `incident` |
-| `incident.updated` | status or field change on an incident | `incident_id`, `status`, full `incident` |
-| `assignment.updated` | dispatch created, patched, or withdrawn | `incident_id`, current `assignments`, optional `vehicle_id` / `water_source_id` |
+| `incident.updated` | status or field change on an incident; also fires when an operator verifies a report (`verified_at` is set, `status` unchanged) | `incident_id`, `status`, full `incident` |
+| `assignment.updated` | assignments created (via an accepted dispatch request), patched, or withdrawn | `incident_id`, current `assignments`, optional `vehicle_id` / `water_source_id` |
+| `dispatch.requested` | operator proposed a crew for a team (`POST /incidents/{id}/dispatch-requests`) | full `request` (`status: pending`) |
+| `dispatch.decided` | the team's komandan accepted or rejected the proposal | full `request` with `status: accepted`/`rejected` and `reason` (refusal note) |
+| `dispatch.withdrawn` | operator cancelled a proposal before the komandan answered | full `request` with `status: withdrawn` |
 | `member.position` | a position ping was accepted | `member_id`, optional `vehicle_id`, `position`, `freshness`, `position_age_seconds` |
 | `member.status` | duty status changed (REST or `status.set`) | `member_id`, `status`, optional `incident_id` |
 | `vehicle.water_level` | manual reading or automatic estimate tick | `vehicle_id`, `level` (0-4), `source`, `confirmed_at` |
+| `vehicle.fuel` | fuel gauge report, simulator burn, or refuel at post | `vehicle_id`, `fuel_pct` (0-100) |
+| `vehicle.updated` | vehicle added / edited / removed in the database | `vehicle_id`, full `vehicle`, `removed: true` on removal |
+| `team.updated` | team added | `team_id`, full `team` |
+| `member.updated` | member added, edited, or removed | `member_id`, full `member`, `removed: true` on removal |
 | `restriction.reported` | officer/operator marked a road | `restriction` (status `pending`) |
 | `restriction.updated` | verification, rejection, or expiry | `restriction_id`, `status`, full `restriction` |
 | `waterSource.updated` | master data create/edit/disable | `water_source`, `removed: true` on delete |
 | `config.updated` | a config key changed | `key`, `value` |
+| `ops.reset` | operator reset the operational day (`POST /reset-operations`) | `cleared`: `{incidents, assignments, dispatch_requests, reporter_links, events}` |
 
 ## Client → server
 
@@ -82,7 +90,11 @@ format is snake_case (`vehicle_id`, `water_source_id`).
 | UI action | Client → server | Server → client event |
 | --- | --- | --- |
 | Active incident list | `GET /incidents?status=active` | `incident.created`, `incident.updated` |
-| Dispatch (Kirim) | `POST /incidents/{id}/assignments` | `assignment.updated`, `member.status` |
+| Verify a report (periksa laporan) | `POST /incidents/{id}/verify` | `incident.updated` (status unchanged, `verified_at` set) |
+| Propose a crew (kirim regu) | `POST /incidents/{id}/dispatch-requests` | `dispatch.requested` |
+| Komandan accepts / rejects | `POST /dispatch-requests/{id}/decision` | `dispatch.decided`, on accept also `assignment.updated`, `member.status`, `incident.updated` |
+| Cancel a proposal | `DELETE /dispatch-requests/{id}` | `dispatch.withdrawn` |
+| Pending proposals | `GET /dispatch-requests?status=pending` | — (request/response) |
 | Change an assignment | `PATCH /assignments/{id}` | `assignment.updated` |
 | Water-source recommendation | `POST /routing/water-source-options` | — (request/response) |
 | Route preview | `POST /routing/route` | — (request/response) |
@@ -90,11 +102,17 @@ format is snake_case (`vehicle_id`, `water_source_id`).
 | Position reporting | `WS position.ping` | `member.position` |
 | Update water level | `POST /vehicles/{id}/water-level` | `vehicle.water_level` |
 | Refill finished | `POST /vehicles/{id}/refill-done` | `vehicle.water_level` |
+| Update fuel gauge (bensin) | `POST /vehicles/{id}/fuel` | `vehicle.fuel` |
+| Add vehicle (custom name) | `POST /vehicles` | `vehicle.updated` |
+| Remove vehicle | `DELETE /vehicles/{id}` | `vehicle.updated` with `removed: true` |
 | "This road doesn't fit" | `POST /road-restrictions` | `restriction.reported` |
 | Verify / reject restriction | `POST /road-restrictions/{id}/verify` | `restriction.updated` |
 | Reporter link | `POST /incidents/{id}/reporter-link` | `incident.updated` when location arrives |
 | Reporter sends location | `POST /reporter/{token}/location` (no auth) | `incident.updated` |
+| Plain-text dispatch report (laporan) | `GET /incidents/{id}/report` | — (plain text, paste-ready for another agency) |
+| Plain-text event log | `GET /log/text?incident_id=…` | — (plain text, newest first) |
 | Top bar numbers | `GET /stats/today` | refreshed on `incident.updated` |
+| Reset operasi hari ini | `POST /reset-operations` | `ops.reset` |
 | Reconnect / first load | `GET /snapshot` or `WS snapshot.request` | snapshot reply |
 
 ## Versioning

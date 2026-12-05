@@ -88,6 +88,16 @@ def build_app(
     app = create_app(store, config, hub=hub, sim=sim)
     hub.attach(app)
 
+    # Dev server: static assets must revalidate on every reload (ETag → 304 when unchanged).
+    # Without Cache-Control browsers heuristic-cache e.g. styles.css, and a normal reload can
+    # pair new HTML with stale CSS/JS (symptom: UI renders but interactions look dead).
+    @app.middleware("http")
+    async def _no_cache_static(request, call_next):
+        response = await call_next(request)
+        if request.url.path.split("/")[1] in {"ops", "field", "db", "shared", "vendor", "data"}:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     apps_root = REPO_ROOT / "apps"
     for name, html in (("ops", True), ("field", True), ("db", True), ("shared", False), ("vendor", False),
                        ("data", False)):

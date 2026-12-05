@@ -71,6 +71,25 @@ export async function rest(method, path, body, retry = true) {
   return r.status === 204 ? null : r.json();
 }
 
+// Same auth handling as `rest`, but returns the body as text — used by the plain-text
+// report/log endpoints (GET /incidents/{id}/report, GET /log/text).
+export async function text(method, path, retry = true) {
+  const s = loadSession();
+  const headers = {};
+  if (s?.token) headers.Authorization = `Bearer ${s.token}`;
+  const r = await fetch(path, { method, headers });
+  if (!r.ok) {
+    const err = apiError(r.status, await r.json().catch(() => ({})));
+    const creds = loadCredentials();
+    if (err.status === 401 && retry && creds) {
+      await login(creds.app, creds.username, creds.password);
+      return text(method, path, false);
+    }
+    throw err;
+  }
+  return r.text();
+}
+
 // Restore a stored session, but verify it against the server first: tokens live in process
 // memory, so a restarted dev server invalidates them. auth/refresh is the probe because it
 // requires a valid bearer token (most GET endpoints are unauthenticated). On success the

@@ -6,10 +6,11 @@
 <title>SiREN — Petugas</title>
 <link rel="stylesheet" href="/vendor/maplibre-gl.css">
 <link rel="stylesheet" href="/shared/styles.css">
+<script src="/shared/theme.js"></script>
 </head>
 <body>
 <header class="top">
-  <div class="logo"><svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><path d="M5 22v-6a9 9 0 0 1 18 0v6z" fill="#ff6b2c"/><rect x="3" y="22" width="22" height="3" rx="1.5" fill="#38bdf8"/><path d="M14 2v3M4 6l2 2M24 6l-2 2" stroke="#fbbf24" stroke-width="2" stroke-linecap="round"/></svg><span>Si<b>REN</b></span></div>
+  <div class="logo"><svg class="mk" width="24" height="24" viewBox="0 0 28 28" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22v-6a8 8 0 0 1 16 0v6zM3.5 22h21"/><path d="M14 3.5v3M5 7l2 2M23 7l-2 2"/><circle class="d" cx="14" cy="16" r="2" stroke="none"/></svg><span>Si<b>REN</b></span></div>
   <nav class="tabs">
     <button onclick="location.href='/ops/'">Operator</button>
     <button class="on">Petugas</button>
@@ -27,6 +28,7 @@
       <div class="minimap" id="fmap"></div>
       <div class="mini" id="crew"></div>
     </div>
+    <div class="box" id="reqbox" hidden></div>
     <button class="bigbtn" id="bigbtn" hidden></button>
     <div class="qa">
       <button id="waterbtn">Update air<br><small>—</small></button>
@@ -62,15 +64,16 @@ import { login, loadSession, ensureSession, rest, connectWS, errText } from '/sh
 import { createMap, mapData, applyMap } from '/shared/map.js';
 
 const STC = {
-  Standby: '#34d399', Dispatched: '#fbbf24', EnRoute: '#fb923c', OnScene: '#f43f5e',
-  Returning: '#818cf8', IsiUlang: '#38bdf8', Istirahat: '#94a3b8', Offline: '#566274',
+  Standby: '#45c48a', Dispatched: '#e5b84a', EnRoute: '#e8934f', OnScene: '#e5575f',
+  Returning: '#8c93e8', IsiUlang: '#4aaee0', Istirahat: '#8b93a1', Offline: '#6b7482',
 };
 const ACTIVE = ['Dispatched', 'EnRoute', 'OnScene', 'IsiUlang', 'Returning'];
 const SELF_SET = ['IsiUlang', 'Istirahat'];
-const GPS = { live: ['●', '#34d399'], stale: ['◐', '#fbbf24'], offline: ['○', '#566274'] };
+const GPS = { live: ['●', '#45c48a'], stale: ['◐', '#e5b84a'], offline: ['○', '#6b7482'] };
 
 let S = null, cfg = null, ws = null, map = null, sess = null;
 let gameMode = false, mockOn = false, sheet = false, ownPos = null, lastPing = 0;
+let rejectTo = null, rejectText = ''; // the pending request whose reason box is open
 let clockBase = { server: Date.now(), local: Date.now() };
 const serverNowMs = () => clockBase.server + (Date.now() - clockBase.local) * ((gameMode || mockOn) ? Number(c('game.speed') || 8) : 1);
 
@@ -79,6 +82,13 @@ const c = (key) => key.split('.').reduce((o, p) => o?.[p], cfg);
 const lab = (kind, s) => c(kind)?.[s]?.label ?? s;
 const me = () => S?.members.find((m) => m.id === sess?.member_id);
 const myVeh = () => S?.vehicles.find((v) => v.id === me()?.vehicle_id);
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+const veh = (id) => S?.vehicles.find((v) => v.id === id);
+const water = (id) => S?.water_sources.find((w) => w.id === id);
+const memberOf = (id) => S?.members.find((m) => m.id === id);
+// Pending proposals for my team — only the komandan of that team may answer them.
+const myReqs = () => (S?.dispatch_requests || []).filter((q) => q.status === 'pending'
+  && q.team_id === me()?.team_id && me()?.role === 'komandan');
 const myInc = () => {
   if (!S) return null;
   const a = S.assignments.find((x) => x.member_id === sess.member_id && ['Dispatched', 'EnRoute', 'OnScene', 'Returning'].includes(x.status));
@@ -131,6 +141,11 @@ function fold(ev) {
     case 'incident.created': S.incidents.push({ ...p.incident, location: p.incident.location ?? { lat: p.incident.lat, lon: p.incident.lon } }); break;
     case 'incident.updated': { const i = S.incidents.find((x) => x.id === p.incident_id); if (i) Object.assign(i, p.incident, { location: p.incident.location ?? { lat: p.incident.lat, lon: p.incident.lon } }); break; }
     case 'assignment.updated': for (const a of p.assignments) { const x = S.assignments.find((y) => y.id === a.id); if (x) Object.assign(x, a); else S.assignments.push(a); } break;
+    case 'dispatch.requested': { S.dispatch_requests ||= []; const q = S.dispatch_requests.find((x) => x.id === p.request.id); if (q) Object.assign(q, p.request); else S.dispatch_requests.push(p.request);
+      if (me()?.role === 'komandan' && p.request.team_id === me()?.team_id) toast('Usulan penugasan menunggu keputusanmu'); break; }
+    case 'dispatch.decided': { const q = S.dispatch_requests?.find((x) => x.id === p.request.id); if (q) Object.assign(q, p.request);
+      if (me()?.role === 'komandan' && p.request.team_id === me()?.team_id) toast(p.request.status === 'accepted' ? 'Usulan kamu diterima — regu ditugaskan' : 'Usulan kamu ditolak'); break; }
+    case 'dispatch.withdrawn': { const q = S.dispatch_requests?.find((x) => x.id === p.request.id); if (q) Object.assign(q, p.request); break; }
     case 'vehicle.water_level': { const v = S.vehicles.find((x) => x.id === p.vehicle_id); if (v) { v.water_level = p.level; v.water_level_source = p.source; v.water_level_confirmed_at = p.confirmed_at; v.estimated = p.source === 'estimate'; } break; }
     case 'restriction.reported': if (!S.road_restrictions.some((r) => r.id === p.restriction.id)) S.road_restrictions.push(p.restriction); toast('Jalan tidak muat dilaporkan — menunggu verifikasi operator'); break;
     case 'config.updated': { let o = cfg; const parts = p.key.split('.'); parts.slice(0, -1).forEach((k) => { o = o[k] ??= {}; }); o[parts.at(-1)] = p.value; break; }
@@ -146,8 +161,8 @@ async function initMap() {
 }
 function paintMap() {
   if (!map || !S) return;
-  const teamColor = (tid) => S.teams.find((t) => t.id === tid)?.color ?? '#ff9f68';
-  applyMap(map, mapData(S, { vehicleColor: (v) => teamColor(v.team_id), memberColor: (m) => STC[m.status] ?? '#e8edf4' }));
+  const teamColor = (tid) => S.teams.find((t) => t.id === tid)?.color ?? '#8b93a1';
+  applyMap(map, mapData(S, { vehicleColor: (v) => teamColor(v.team_id), memberColor: (m) => STC[m.status] ?? '#e6e9ef' }));
 }
 
 // ---- ping loop ----
@@ -203,6 +218,46 @@ $('#roaddr').addEventListener('click', async () => {
     });
   } catch (err) { toast(errText(err)); }
 });
+$('#reqbox').addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-r]'); if (!el) return;
+  const id = el.dataset.id;
+  if (el.dataset.r === 'ok') {
+    try { await rest('POST', `/dispatch-requests/${id}/decision`, { decision: 'accepted' }); toast('Usulan diterima — regu ditugaskan'); }
+    catch (err) { toast(errText(err)); }
+    rejectTo = null; render(); return;
+  }
+  if (el.dataset.r === 'no') { rejectTo = id; rejectText = ''; renderReqs(); $('#reqbox textarea[data-r=reason]')?.focus(); return; }
+  if (el.dataset.r === 'submit') {
+    const reason = $('#reqbox textarea[data-r=reason]')?.value || '';
+    try { await rest('POST', `/dispatch-requests/${id}/decision`, { decision: 'rejected', reason: reason || null }); toast('Usulan ditolak — kamu tetap siaga'); }
+    catch (err) { toast(errText(err)); }
+    rejectTo = null; render();
+  }
+});
+$('#reqbox').addEventListener('input', (e) => { if (e.target.matches('textarea')) rejectText = e.target.value; });
+function renderReqs() {
+  const box = $('#reqbox');
+  const qs = myReqs();
+  box.hidden = !qs.length;
+  if (!qs.length) { rejectTo = null; box.innerHTML = ''; return; }
+  // WS repaints every couple of seconds; don't rebuild the box while the reason is being typed.
+  if (document.activeElement?.matches?.('#reqbox textarea')) return;
+  box.innerHTML = `<h4>Usulan penugasan menunggu keputusanmu</h4>` + qs.map((q) => {
+    const i = S.incidents.find((x) => x.id === q.incident_id);
+    const names = q.members.map((m) => memberOf(m)?.name ?? m).join(', ');
+    const rej = rejectTo === q.id;
+    return `<div class="req">
+      <b>${esc(q.incident_id)} · ${esc(i?.type ?? '')}${i?.level ? ` · tingkat ${lab('incident_level', i.level)}` : ''}</b><br>
+      <small>${esc(i?.address ?? '')}</small><br>
+      <small>${names}${q.vehicle_id ? ` · ${veh(q.vehicle_id)?.name ?? ''}` : ' · tanpa kendaraan'}${q.water_source_id ? ` · air: ${water(q.water_source_id)?.name ?? ''}` : ''}</small>
+      ${rej ? `<textarea data-r="reason" rows="2" placeholder="Alasan penolakan (opsional)">${esc(rejectText)}</textarea>` : ''}
+      <div class="row" style="gap:6px;margin-top:6px">
+        <button class="btn go" data-r="ok" data-id="${q.id}">Terima &amp; ditugaskan</button>
+        <button class="btn" data-r="${rej ? 'submit' : 'no'}" data-id="${q.id}">${rej ? 'Kirim penolakan' : 'Tolak'}</button>
+      </div>
+    </div>`;
+  }).join('');
+}
 function renderSheet() {
   const v = myVeh();
   const opts = (c('water_level.options') || []).slice().reverse();
@@ -252,6 +307,7 @@ function render() {
   if (target) $('#bigbtn').textContent = c('transitions.next_action_label')?.[target] ?? lab('member_status', target);
   $('#waterbtn').innerHTML = `Update air<br><small>${lvLabel(v?.water_level ?? 0)} · ${v?.water_level_confirmed_at ? age((serverNowMs() - Date.parse(v.water_level_confirmed_at)) / 1000) : 'belum ada bacaan'}</small>`;
   $('#seg').innerHTML = SELF_SET.map((s) => `<button data-v="${s}" class="${m.status === s ? 'on' : ''}" style="--c:var(--st-${s})">${lab('member_status', s)}</button>`).join('');
+  renderReqs();
   renderSheet();
 }
 setInterval(() => {

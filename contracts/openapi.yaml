@@ -174,8 +174,9 @@ paths:
     get: {tags: [master], responses: {"200": {content: {application/json: {schema: {type: array, items: {"$ref": "#/components/schemas/Vehicle"}}}}}}}
     post:
       tags: [master]
+      summary: Add a vehicle to the database; name is custom (operator input), vehicle_type required
       requestBody: {required: true, content: {application/json: {schema: {"$ref": "#/components/schemas/Vehicle"}}}}
-      responses: {"201": {content: {application/json: {schema: {"$ref": "#/components/schemas/Vehicle"}}}}}
+      responses: {"201": {content: {application/json: {schema: {"$ref": "#/components/schemas/Vehicle"}}}}, "400": {"$ref": "#/components/responses/Error"}}
 
   /vehicles/{id}:
     get:
@@ -187,6 +188,15 @@ paths:
       parameters: [{name: id, in: path, required: true, schema: {type: string}}]
       requestBody: {required: true, content: {application/json: {schema: {type: object, description: "any subset of Vehicle fields"}}}}
       responses: {"200": {content: {application/json: {schema: {"$ref": "#/components/schemas/Vehicle"}}}}}
+    delete:
+      tags: [master]
+      summary: Remove a vehicle from the database; members/assignments detach, water readings drop with it
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses:
+        "200": {content: {application/json: {schema: {type: object, properties: {id: {type: string}, name: {type: string}, removed: {type: boolean}}}}}}
+        "403": {"$ref": "#/components/responses/Error"}
+        "404": {"$ref": "#/components/responses/Error"}
+        "409": {"$ref": "#/components/responses/Error"}
 
   /vehicles/{id}/water-level:
     post:
@@ -216,6 +226,25 @@ paths:
       responses:
         "200": {content: {application/json: {schema: {"$ref": "#/components/schemas/Vehicle"}}}}
         "409": {"$ref": "#/components/responses/Error"}
+
+  /vehicles/{id}/fuel:
+    post:
+      tags: [master]
+      summary: Fuel gauge report (percent) by operator or officer
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fuel_pct]
+              properties:
+                fuel_pct: {type: number, minimum: 0, maximum: 100}
+      responses:
+        "200": {content: {application/json: {schema: {"$ref": "#/components/schemas/Vehicle"}}}}
+        "400": {"$ref": "#/components/responses/Error"}
+        "404": {"$ref": "#/components/responses/Error"}
 
   /water-sources:
     get:
@@ -263,10 +292,38 @@ paths:
         "200": {content: {application/json: {schema: {"$ref": "#/components/schemas/Incident"}}}}
         "409": {description: "status transition not allowed"}
 
-  /incidents/{id}/assignments:
+  /incidents/{id}/verify:
+    post:
+      tags: [incidents]
+      summary: >
+        Operator confirms a report is real (docs/newFinding.md item 1). Only an operator may
+        verify; dispatch refuses anything unverified. Emits incident.updated (status unchanged,
+        verified_at set).
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses:
+        "200": {content: {application/json: {schema: {"$ref": "#/components/schemas/Incident"}}}}
+        "403": {"$ref": "#/components/responses/Error"}
+        "404": {"$ref": "#/components/responses/Error"}
+        "409": {description: "already verified"}
+
+  /incidents/{id}/report:
+    get:
+      tags: [dispatch]
+      summary: >
+        Plain-text dispatch report (laporan) for one incident — paste-ready for another agency:
+        crew, vehicle, water source, route, timestamps, status (docs/newFinding.md item 3).
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses:
+        "200": {content: {text/plain: {schema: {type: string}}}}
+        "404": {"$ref": "#/components/responses/Error"}
+
+  /incidents/{id}/dispatch-requests:
     post:
       tags: [dispatch]
-      summary: Custom per-member dispatch (D9) — one assignment row per member
+      summary: >
+        Propose a crew for a team (D9). Nothing moves: members stay Standby, the incident stays
+        Baru, until the team's komandan answers (docs/newFinding.md item 1). Members from more
+        than one team produce one request row per team; each team's own komandan answers it.
       parameters: [{name: id, in: path, required: true, schema: {type: string}}]
       requestBody:
         required: true
@@ -276,13 +333,58 @@ paths:
               type: object
               required: [members]
               properties:
-                members: {type: array, items: {type: string}, minItems: 1}
+                members: {type: array, items: {type: string}, minItems: 1, description: "member ids; grouped by team into one request per team"}
                 vehicle_id: {type: [string, "null"]}
                 water_source_id: {type: [string, "null"]}
-                roles: {type: [object, "null"], description: "member_id -> role override"}
+                roles: {type: [object, "null"], description: "member_id -> role override (config enum roles_member)"}
       responses:
-        "201": {content: {application/json: {schema: {type: object, properties: {incident: {"$ref": "#/components/schemas/Incident"}, assignments: {type: array, items: {"$ref": "#/components/schemas/Assignment"}}, warnings: {type: array, items: {type: string}}}}}}}
+        "201": {content: {application/json: {schema: {type: object, properties: {requests: {type: array, items: {"$ref": "#/components/schemas/DispatchRequest"}}, warnings: {type: array, items: {type: string}}, route: {"type": ["object", "null"]}}}}}}
         "400": {"$ref": "#/components/responses/Error"}
+        "409": {description: "report not verified yet"}
+
+  /dispatch-requests:
+    get:
+      tags: [dispatch]
+      summary: Dispatch proposals, newest first
+      parameters:
+        - {name: status, in: query, schema: {type: string, enum: [pending, accepted, rejected, withdrawn, all]}}
+        - {name: incident_id, in: query, schema: {type: string}}
+      responses:
+        "200": {content: {application/json: {schema: {type: array, items: {"$ref": "#/components/schemas/DispatchRequest"}}}}}
+
+  /dispatch-requests/{id}/decision:
+    post:
+      tags: [dispatch]
+      summary: >
+        The team's komandan answers the proposal. "accepted" creates the assignments (crew goes
+        to Dispatched, incident to Dispatched); "rejected" leaves everyone Standby and records an
+        optional reason. Any account holding role officer with duty status komandan may answer.
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: {type: string, enum: [accepted, rejected]}
+                reason: {type: [string, "null"], description: "refusal reason shown to the operator"}
+      responses:
+        "200": {content: {application/json: {schema: {"$ref": "#/components/schemas/DispatchRequest"}}}}
+        "403": {"$ref": "#/components/responses/Error"}
+        "404": {"$ref": "#/components/responses/Error"}
+        "409": {description: "already answered, withdrawn, or crew busy since the proposal"}
+
+  /dispatch-requests/{id}:
+    delete:
+      tags: [dispatch]
+      summary: Cancel a proposal before the komandan answers (operator only)
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses:
+        "200": {content: {application/json: {schema: {"$ref": "#/components/schemas/DispatchRequest"}}}}
+        "403": {"$ref": "#/components/responses/Error"}
+        "409": {description: "already answered"}
 
   /assignments/{id}:
     patch:
@@ -420,6 +522,24 @@ paths:
         - {name: limit, in: query, schema: {type: integer, default: 50}}
       responses: {"200": {content: {application/json: {schema: {type: array, items: {"$ref": "#/components/schemas/EventLogEntry"}}}}}}
 
+  /log/text:
+    get:
+      tags: [live]
+      summary: >
+        The event log as plain text, newest first, one line per entry (docs/newFinding.md item 3)
+        — paste-ready for another agency's report. Filter with incident_id to get one dispatch's
+        timeline.
+      parameters:
+        - {name: incident_id, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, default: 100}}
+      responses: {"200": {content: {text/plain: {schema: {type: string}}}}}
+
+  /reset-operations:
+    post:
+      tags: [live]
+      summary: Surgical daily reset (operator only) — delete incidents, assignments, dispatch requests, reporter links and the event log; members and vehicles return to Standby. Accounts, vehicles, water sources and restrictions stay; archive the database first if history must survive.
+      responses: {"200": {content: {application/json: {schema: {type: object, required: ["cleared"], properties: {cleared: {type: object, required: ["incidents", "assignments", "dispatch_requests", "reporter_links", "events"], properties: {incidents: {type: integer}, assignments: {type: integer}, dispatch_requests: {type: integer}, reporter_links: {type: integer}, events: {type: integer}}}}}}}, "403": {"$ref": "#/components/responses/Error"}}}
+
   /game/incident:
     post:
       tags: [dev]
@@ -527,6 +647,7 @@ components:
         status: {type: string}
         position: {allOf: [{"$ref": "#/components/schemas/Position"}], description: "latest known position"}
         eta_minutes: {type: [number, "null"]}
+        fuel_pct: {type: number, minimum: 0, maximum: 100, description: "bensin gauge, percent"}
         water_level: {type: integer, minimum: 0, maximum: 4}
         water_level_source: {type: string, enum: [operator, officer, estimate]}
         water_level_confirmed_at: {type: [string, "null"]}
@@ -565,12 +686,33 @@ components:
           properties:
             id: {type: string}
             status: {type: string}
+            level: {type: [string, "null"], description: "risk class set by the operator (config enum incident_level)"}
+            verified_at: {type: [string, "null"], description: "operator confirmed the report; dispatch refuses while null"}
+            verified_by: {type: [string, "null"], description: "account id that confirmed the report"}
             created_at: {type: string, format: date-time}
             dispatched_at: {type: [string, "null"]}
             arrived_at: {type: [string, "null"]}
             finished_at: {type: [string, "null"]}
             cancelled_at: {type: [string, "null"]}
             assignments: {type: array, items: {"$ref": "#/components/schemas/Assignment"}}
+
+    DispatchRequest:
+      type: object
+      required: [id, incident_id, team_id, status, members, requested_at]
+      properties:
+        id: {type: string}
+        incident_id: {type: string}
+        team_id: {type: string}
+        status: {type: string, enum: [pending, accepted, rejected, withdrawn]}
+        members: {type: array, items: {type: string}}
+        vehicle_id: {type: [string, "null"]}
+        water_source_id: {type: [string, "null"]}
+        requested_by: {type: [string, "null"], description: "account username of the proposing operator"}
+        requested_at: {type: string, format: date-time}
+        decided_by: {type: [string, "null"], description: "account username that answered (komandan) or withdrew (operator)"}
+        decided_member_id: {type: [string, "null"], description: "the komandan's member id, when answered"}
+        decided_at: {type: [string, "null"], format: date-time}
+        reason: {type: [string, "null"], description: "komandan's refusal reason, shown to the operator"}
 
     Assignment:
       type: object
@@ -579,6 +721,7 @@ components:
         id: {type: string}
         incident_id: {type: string}
         member_id: {type: string}
+        request_id: {type: [string, "null"], description: "dispatch_request the komandan approved"}
         vehicle_id: {type: [string, "null"]}
         water_source_id: {type: [string, "null"]}
         role: {type: [string, "null"]}
@@ -681,7 +824,7 @@ components:
 
     Snapshot:
       type: object
-      required: [server_ts, config, teams, members, vehicles, water_sources, incidents, assignments, road_restrictions, stats_today]
+      required: [server_ts, config, teams, members, vehicles, water_sources, incidents, assignments, dispatch_requests, road_restrictions, stats_today]
       properties:
         server_ts: {type: string, format: date-time}
         last_event_id: {type: [string, "null"]}
@@ -693,6 +836,7 @@ components:
         water_sources: {type: array, items: {"$ref": "#/components/schemas/WaterSource"}}
         incidents: {type: array, items: {"$ref": "#/components/schemas/Incident"}}
         assignments: {type: array, items: {"$ref": "#/components/schemas/Assignment"}}
+        dispatch_requests: {type: array, items: {"$ref": "#/components/schemas/DispatchRequest"}}
         road_restrictions: {type: array, items: {"$ref": "#/components/schemas/RoadRestriction"}}
         reporter_links: {type: array, items: {"$ref": "#/components/schemas/ReporterLink"}}
         event_log: {type: array, items: {"$ref": "#/components/schemas/EventLogEntry"}}

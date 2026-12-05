@@ -13,11 +13,13 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from siren import dispatch as dispatch_mod
 from siren import geo
 from siren import routing as routing_mod
 from siren import state as state_mod
 from siren import texts
 from siren import timeutil
+from siren.store import Conflict, NotFound
 
 INCIDENT_TIMESTAMPS = {"Dispatched": "dispatched_at", "OnScene": "arrived_at",
                        "Selesai": "finished_at", "Dibatalkan": "cancelled_at"}
@@ -57,6 +59,8 @@ class Simulator:
         self._pings: dict[str, float] = {}
         self._crew: dict[str, dict] = {}
         self._station: tuple[float, float] | None = None
+        self._await_verify: dict[str, float] = {}  # incident id -> when the virtual operator verifies
+        self._await_answer: dict[str, float] = {}  # dispatch request id -> when the komandan answers
 
     # ---- helpers ----
 
@@ -181,7 +185,8 @@ class Simulator:
             tick = max(0.2, float(cfg.get("game.tick_seconds", 1)))
             speed = max(1.0, float(cfg.get("game.speed", 8)))
             await asyncio.sleep(tick / speed)
-            self.tick(self.store.now_seconds())
+            with self.store.write_batch():
+                self.tick(self.store.now_seconds())
 
     def tick(self, now: float) -> None:
         self.ticks += 1
@@ -194,6 +199,7 @@ class Simulator:
             self.spawn_now()
         self._standby(cfg, now)
         self._crews(cfg, now)
+        self._dispatch_flow(cfg, now)
         self._reports(cfg, now)
 
     def spawn_now(self) -> dict:
@@ -214,6 +220,116 @@ class Simulator:
         self._emit("incident.created", {"incident": row},
                    texts.incident_created(self.store.config, row), row["id"])
         return row
+
+    # ---- dispatch flow (docs/newFinding.md) ----
+
+    def _dispatch_emit(self) -> Callable[..., None]:
+        """Emitter with the same signature siren.dispatch expects; the hub mirrors REST broadcasts."""
+        def emit(etype: str, payload: dict, text: str, *, incident_id: str | None = None,
+                 member_id: str | None = None) -> None:
+            self._emit(etype, payload, text, incident_id=incident_id, actor_member_id=member_id)
+        return emit
+
+    def _operator_account(self) -> dict:
+        """Virtual operator session — game mode stands in for the person at the dispatch desk."""
+        return {"id": None, "username": "operator", "role": "operator", "member_id": None}
+
+    def _officer_account(self, member: dict) -> dict:
+        return {"id": None, "username": member["name"], "role": "officer", "member_id": member["id"]}
+
+    def _dispatch_flow(self, cfg: Any, now: float) -> None:
+        """Verify a fresh report, propose a crew, then let the team's komandan answer — the same
+        siren.dispatch calls the REST endpoints make. `game.auto_dispatch: false` leaves the whole
+        flow to a human operator."""
+        if not cfg.get("game.auto_dispatch", True):
+            return
+        emit = self._dispatch_emit()
+        for inc in self.store.incidents("active"):
+            if inc.get("verified_at"):
+                continue
+            due = self._await_verify.setdefault(
+                inc["id"], now + float(cfg.get("game.verify_delay_minutes", 0.4)) * 60)
+            if now < due:
+                continue
+            del self._await_verify[inc["id"]]
+            self._verify_and_propose(inc, emit)
+
+        for req in self.store.dispatch_requests(status="pending"):
+            # Proposals a human operator made over REST are answered too; the deadline is
+            # measured from when they were requested, not from this tick.
+            self._await_answer.setdefault(req["id"], self._answer_due(req))
+        for request_id in sorted(self._await_answer):
+            if now < self._await_answer[request_id]:
+                continue
+            del self._await_answer[request_id]
+            self._answer(request_id, emit)
+
+    def _answer_due(self, req: dict) -> float:
+        """When the virtual komandan answers a pending proposal: approval_delay after it was sent."""
+        delay = float(self.store.config.get("game.approval_delay_minutes", 0.2)) * 60
+        return timeutil.parse_iso(req["requested_at"]).timestamp() + delay
+
+    def _verify_and_propose(self, inc: dict, emit: Callable[..., None]) -> None:
+        """Virtual operator: verify the report, pick a risk level, propose one team's crew."""
+        levels = list(self.store.config.get("incident_level") or {})
+        row = self.store.update_incident(inc["id"], {
+            "level": self.rng.choice(levels or ["Rendah"]),
+            "verified_at": self.store.now_iso(),
+        })
+        self._emit("incident.updated", {"incident_id": inc["id"], "verified": True, "incident": row},
+                   texts.incident_verified(self.store.config, row, "operator"), inc["id"])
+        crew = self._pick_crew(inc)
+        if crew is None:
+            return
+        members, vehicle_id, water_id = crew
+        try:
+            dispatch_mod.propose(self.store.config, self.store, emit, self._operator_account(),
+                                 inc["id"], {"members": [m["id"] for m in members],
+                                             "vehicle_id": vehicle_id, "water_source_id": water_id})
+        except (Conflict, NotFound, dispatch_mod.Busy, dispatch_mod.DispatchError):
+            return
+        # The pending sweep schedules the answer from req["requested_at"] on the next tick.
+
+    def _pick_crew(self, inc: dict) -> tuple[list[dict], str | None, str | None] | None:
+        """A Standby vehicle and its team's komandan plus up to two free members; nearest usable water."""
+        standby = [v for v in self.store.vehicles() if v["status"] == "Standby"]
+        if not standby:
+            return None
+        trucks = [v for v in standby if v["vehicle_type"] == "truck"]
+        veh = trucks[0] if trucks else standby[0]
+        free = [m for m in self.store.members()
+                if m["status"] == "Standby" and (not veh.get("team_id") or m["team_id"] == veh["team_id"])]
+        komandan = next((m for m in free if m["role"] == "komandan"), None)
+        if komandan is None:
+            return None
+        crew = [komandan] + [m for m in free if m["id"] != komandan["id"]][:2]
+        return crew, veh["id"], self._nearest_water(veh, inc)
+
+    def _nearest_water(self, veh: dict, inc: dict) -> str | None:
+        """Water source nearest to the incident, among the usable ones."""
+        sources = [w for w in self.store.water_sources() if w.get("status") == "active"]
+        if not sources:
+            return None
+        return min(sources, key=lambda w: geo.haversine_km((w["lat"], w["lon"]),
+                                                           (inc["lat"], inc["lon"])))["id"]
+
+    def _answer(self, request_id: str, emit: Callable[..., None]) -> None:
+        """Virtual komandan answers; a refusal carries a reason the operator sees."""
+        cfg = self.store.config
+        try:
+            req = self.store.dispatch_request(request_id)
+        except NotFound:
+            return
+        komandan = self.store.komandan(req["team_id"])
+        if komandan is None:
+            return
+        reject = self.rng.random() < float(cfg.get("game.approval_reject_probability", 0.15))
+        reason = self.rng.choice(cfg.get("game.reject_reasons") or []) if reject else None
+        try:
+            dispatch_mod.decide(cfg, self.store, emit, self._officer_account(komandan),
+                                request_id, "rejected" if reject else "accepted", reason)
+        except (Conflict, NotFound, dispatch_mod.Busy, dispatch_mod.DispatchError, ValueError):
+            return
 
     def _standby(self, cfg: Any, now: float) -> None:
         """Standby officers keep pinging at standby rate; some pings are skipped so freshness
@@ -284,9 +400,12 @@ class Simulator:
             else:
                 pos = self._leg_pos(leg, rem / leg["minutes"] if leg["minutes"] else 0.0)
                 break
+        driven = geo.haversine_km(crew["pos"], pos)
         crew["pos"] = pos
         if asg["vehicle_id"]:
             self.store.update_vehicle(asg["vehicle_id"], {"lat": pos[0], "lon": pos[1]})
+            if driven > 0:
+                self._burn_fuel(asg["vehicle_id"], driven)
         self._ping_crew(asg, crew, pos, now)
         if frac >= 1.0:
             if crew["stage"] == "enroute":
@@ -297,6 +416,17 @@ class Simulator:
                 crew["drain"] = 0.0
             else:
                 self._finish(asg, crew)
+
+    def _burn_fuel(self, vehicle_id: str, km: float) -> None:
+        """Odometer burn at game.fuel_per_km for the vehicle type; emits vehicle.fuel only
+        when the gauge moves by a whole percent, so the UI follows the trip."""
+        veh = self.store.vehicle(vehicle_id)
+        rate = float(self.store.config.get(f"game.fuel_per_km.{veh['vehicle_type']}", 0.3))
+        new = max(0.0, veh["fuel_pct"] - km * rate)
+        if round(new) != round(veh["fuel_pct"]):
+            row = self.store.record_fuel(vehicle_id, new)
+            self._emit("vehicle.fuel", {"vehicle_id": vehicle_id, "fuel_pct": row["fuel_pct"]},
+                       texts.vehicle_fuel(row["name"], row["fuel_pct"]))
 
     def _ping_crew(self, asg: dict, crew: dict, pos: tuple[float, float], now: float) -> None:
         """Crew pings drive freshness and the vehicle odometer (km_today sums pings)."""
@@ -374,6 +504,11 @@ class Simulator:
         if asg["vehicle_id"]:
             state_mod.recompute_vehicle(self.store.config, self.store, asg["vehicle_id"])
             self.store.update_vehicle(asg["vehicle_id"], {"eta_minutes": None})
+            veh = self.store.vehicle(asg["vehicle_id"])
+            if veh["fuel_pct"] < 100:
+                row = self.store.record_fuel(asg["vehicle_id"], 100)
+                self._emit("vehicle.fuel", {"vehicle_id": asg["vehicle_id"], "fuel_pct": 100.0},
+                           texts.fuel_refilled(row["name"]))
         crew["stage"] = "done"
 
     def _reports(self, cfg: Any, now: float) -> None:

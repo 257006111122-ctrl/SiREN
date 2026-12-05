@@ -31,6 +31,11 @@ const T = {
   bg: '#04161a', road: '#0a3c4b', casing: '#05222b', water: '#0d5a6f', building: '#0a4d60', landuse: '#07252c',
 };
 
+// Vendored glyph sheet (apps/vendor/glyphs, served by the backend at /vendor/) so
+// symbol labels render offline; Open Sans Semibold ranges 0-511 cover Latin + Latin-1.
+const GLYPH_FONT = ['Open Sans Semibold'];
+const GLYPHS_URL = '/vendor/glyphs/{fontstack}/{range}.pbf';
+
 async function bboxFromConfig() {
   try {
     const b = await fetch('/config/geodata.bbox').then((r) => (r.ok ? r.json() : null));
@@ -62,8 +67,8 @@ async function realBasemap() {
 function basemapLayers(source) {
   if (source === 'pmtiles') {
     // protomaps basemap 4.15 layers (earth, landuse, landcover, water, roads,
-    // buildings) painted with the blueprint tokens; no text labels (no glyph
-    // sheet vendored). Feature `kind` drives road ranking and water strokes.
+    // buildings) painted with the blueprint tokens; road names labelled from the
+    // OSM `name` via the vendored glyph sheet. `kind` drives road ranking/water.
     return [
       { id: 'earth', type: 'fill', source: 'basemap', 'source-layer': 'earth',
         paint: { 'fill-color': T.bg } },
@@ -89,6 +94,22 @@ function basemapLayers(source) {
       { id: 'road-minor', type: 'line', source: 'basemap', 'source-layer': 'roads',
         filter: ['==', ['get', 'kind'], 'minor_road'],
         paint: { 'line-color': T.road, 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 0.8, 14, 2] } },
+      // Road-name labels — OSM `name` on the roads layer, blueprint palette.
+      { id: 'road-label-major', type: 'symbol', source: 'basemap', 'source-layer': 'roads',
+        filter: ['all', ['==', ['get', 'kind'], 'major_road'], ['has', 'name']],
+        layout: { 'text-field': ['get', 'name'], 'text-font': GLYPH_FONT,
+                  'text-size': ['interpolate', ['linear'], ['zoom'], 9, 10, 14, 14],
+                  'symbol-placement': 'line', 'text-padding': 2 },
+        paint: { 'text-color': '#c9d8e2', 'text-halo-color': T.casing,
+                 'text-halo-width': 1.3, 'text-halo-blur': 0.5 } },
+      { id: 'road-label-minor', type: 'symbol', source: 'basemap', 'source-layer': 'roads',
+        minzoom: 11,
+        filter: ['all', ['==', ['get', 'kind'], 'minor_road'], ['has', 'name']],
+        layout: { 'text-field': ['get', 'name'], 'text-font': GLYPH_FONT,
+                  'text-size': ['interpolate', ['linear'], ['zoom'], 11, 9, 14, 12],
+                  'symbol-placement': 'line', 'text-padding': 2 },
+        paint: { 'text-color': '#9fb6c4', 'text-halo-color': T.casing,
+                 'text-halo-width': 1.2, 'text-halo-blur': 0.5 } },
     ];
   }
   // Synthetic grid fallback (prototype schematic, kept for offline/no-tiles dev).
@@ -97,10 +118,19 @@ function basemapLayers(source) {
     lineLayer('riverline', 'basemap', ['==', ['get', 'kind'], 'riverline'], C.riverLine, 1.5),
     lineLayer('roads', 'basemap', ['==', ['get', 'kind'], 'road'], C.roadMinor, 4),
     lineLayer('roads-major', 'basemap', ['all', ['==', ['get', 'kind'], 'road'], ['==', ['get', 'major'], true]], C.roadMajor, 7),
+    // Road names on the schematic grid — basemap.geojson carries `name` per road.
+    { id: 'road-labels-grid', type: 'symbol', source: 'basemap',
+      filter: ['all', ['==', ['get', 'kind'], 'road'], ['has', 'name']],
+      layout: { 'text-field': ['get', 'name'], 'text-font': GLYPH_FONT,
+                'text-size': ['step', ['zoom'],
+                  ['case', ['==', ['get', 'major'], true], 11, 9],
+                  13, ['case', ['==', ['get', 'major'], true], 14, 11]],
+                'symbol-placement': 'line', 'text-padding': 2 },
+      paint: { 'text-color': C.ink, 'text-halo-color': '#080c12', 'text-halo-width': 1.3 } },
   ];
 }
 
-export async function createMap(container, { bounds } = {}) {
+export async function createMap(container, { bounds, onRightClick } = {}) {
   bounds = bounds || (await bboxFromConfig()) || [[107.65, -7.25], [107.81, -7.08]];
   const real = await realBasemap();
   let basemapSource;
@@ -122,6 +152,7 @@ export async function createMap(container, { bounds } = {}) {
   const empty = FC([]);
   const style = {
     version: 8,
+    glyphs: GLYPHS_URL,
     sources: {
       basemap: basemapSource,
       stations: { type: 'geojson', data: empty },
@@ -148,7 +179,8 @@ export async function createMap(container, { bounds } = {}) {
       circleLayer('incident-dot', 'incidents', 12, 3),
     ],
   };
-  const map = new maplibregl.Map({ container, style, attributionControl: false });
+  const map = new maplibregl.Map({ container, style, attributionControl: false,
+    pixelRatio: Math.min(1.25, window.devicePixelRatio || 1), antialias: false, fadeDuration: 0 });
   // Camera without waiting for 'load' (headless browsers may never fire it): approximate fit.
   try {
     const [sw, ne] = bounds;
@@ -158,6 +190,38 @@ export async function createMap(container, { bounds } = {}) {
     map.setZoom(Math.max(1, zoom));
     map.fitBounds(bounds, { padding: 24 }); // exact once style loads
   } catch { /* keep default camera */ }
+  // Mouse rebind: middle-drag orbits the camera (bearing + pitch); right button is left
+  // free for the app's point menu (onRightClick), so built-in right-drag rotate is off.
+  map.dragRotate.disable();
+  const canvas = map.getCanvas();
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault()); // no browser menu over the map
+  let orbit = null, rpress = null;
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 1 && e.button !== 2) return;
+    e.preventDefault(); // middle: kill autoscroll / X11 paste; right: menu logic owns it
+    canvas.setPointerCapture(e.pointerId);
+    if (e.button === 1) orbit = { x: e.clientX, y: e.clientY, bearing: map.getBearing(), pitch: map.getPitch() };
+    else rpress = { x: e.clientX, y: e.clientY, moved: false };
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (orbit) {
+      map.setBearing(orbit.bearing - (e.clientX - orbit.x) * 0.25);
+      map.setPitch(Math.max(0, Math.min(map.getMaxPitch?.() ?? 60, orbit.pitch + (e.clientY - orbit.y) * 0.25)));
+    } else if (rpress && !rpress.moved && Math.hypot(e.clientX - rpress.x, e.clientY - rpress.y) > 4) {
+      rpress.moved = true; // dragged, not clicked — no menu on release
+    }
+  });
+  canvas.addEventListener('pointerup', (e) => {
+    if (e.button === 1) { orbit = null; return; }
+    if (e.button !== 2 || !rpress) return;
+    const p = rpress; rpress = null;
+    if (p.moved || !onRightClick) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    const ll = map.unproject([x, y]);
+    onRightClick(ll.lat, ll.lng, x, y);
+  });
+  canvas.addEventListener('pointercancel', () => { orbit = null; rpress = null; });
   return map;
 }
 
@@ -208,8 +272,29 @@ export function mapData(state, ui = {}) {
 }
 
 export function applyMap(map, data) {
-  for (const [name, fc] of Object.entries(data)) map.getSource(name)?.setData(fc);
+  // Pi perf: re-serialising + setData on every source per event re-indexes GeoJSON.
+  // Skip sources whose payload is identical to the last applied one; repaint only
+  // when something actually changed. The cache is only written once setData really
+  // ran: before the style loads getSource() is undefined, and caching then would
+  // skip static sources (water, incidents, stations) on every later paint forever.
+  let changed = false, missing = false;
+  for (const [name, fc] of Object.entries(data)) {
+    const json = JSON.stringify(fc);
+    if (applyMap._last?.get(name) === json) continue;
+    const src = map.getSource(name);
+    if (!src) { missing = true; continue; } // style not loaded yet — retry below
+    applyMap._last.set(name, json);
+    src.setData(fc);
+    changed = true;
+  }
+  if (missing) {
+    clearTimeout(applyMap._retry);
+    applyMap._retry = setTimeout(() => applyMap(map, data), 250);
+  }
+  if (!changed) return;
   map.triggerRepaint();
   // Headless browsers may not run the rAF loop; draw immediately.
   try { map.render(); } catch { /* render loop takes over in real browsers */ }
 }
+applyMap._last = new Map();
+applyMap._retry = null;

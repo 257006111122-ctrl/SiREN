@@ -61,6 +61,8 @@ CREATE TABLE vehicle (
   lat            DOUBLE PRECISION,
   lon            DOUBLE PRECISION,
   eta_minutes    DOUBLE PRECISION,                -- last planned route ETA; cleared on Standby
+  fuel_pct       DOUBLE PRECISION NOT NULL DEFAULT 100
+    CHECK (fuel_pct BETWEEN 0 AND 100),           -- bensin gauge (percent)
   updated_at     TIMESTAMPTZ,
   CHECK (status <> '')
 );
@@ -150,6 +152,12 @@ CREATE TABLE incident (
   reporter_account_id TEXT REFERENCES account(id),
   reporter_link_id    TEXT,
   status        TEXT NOT NULL DEFAULT 'Baru',
+  -- Risk class, set manually by the operator (config enum incident_level); NULL = not set.
+  level         TEXT,
+  -- A report is a phone/link intake: verified_at stays NULL until an operator confirms it
+  -- (POST /incidents/{id}/verify). Dispatch refuses unverified reports.
+  verified_at   TIMESTAMPTZ,
+  verified_by   TEXT REFERENCES account(id),
   lat           DOUBLE PRECISION NOT NULL,
   lon           DOUBLE PRECISION NOT NULL,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -160,8 +168,30 @@ CREATE TABLE incident (
   CHECK (status <> '')
 );
 
+-- One proposed dispatch from the operator to a team's komandan (docs/newFinding.md item 1).
+-- The operator picks members (usually "all standby"), the request lands with status
+-- 'pending', and only the team's komandan can move it to accepted/rejected. Accepting is
+-- what creates the assignment rows below; rejecting leaves every member Standby.
+CREATE TABLE dispatch_request (
+  id              TEXT PRIMARY KEY,
+  incident_id     TEXT NOT NULL REFERENCES incident(id) ON DELETE CASCADE,
+  team_id         TEXT NOT NULL REFERENCES team(id) ON DELETE RESTRICT,
+  status          TEXT NOT NULL DEFAULT 'pending',   -- pending | accepted | rejected | withdrawn
+  members         JSONB NOT NULL DEFAULT '[]',       -- proposed member ids
+  vehicle_id      TEXT REFERENCES vehicle(id) ON DELETE SET NULL,
+  water_source_id TEXT REFERENCES water_source(id) ON DELETE SET NULL,
+  requested_by    TEXT REFERENCES account(id),
+  requested_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  decided_by      TEXT REFERENCES account(id),
+  decided_member_id TEXT REFERENCES member(id),     -- the komandan who answered
+  decided_at      TIMESTAMPTZ,
+  reason          TEXT,                             -- rejection note, shown to the operator
+  CHECK (status <> '')
+);
+
 -- One row per member per incident: dispatch is custom per member (D9), so a team can
 -- be split across incidents and one incident can draw members from two teams.
+-- request_id traces the assignment back to the dispatch_request the komandan approved.
 CREATE TABLE assignment (
   id              TEXT PRIMARY KEY,
   incident_id     TEXT NOT NULL REFERENCES incident(id) ON DELETE CASCADE,
@@ -169,6 +199,7 @@ CREATE TABLE assignment (
   vehicle_id      TEXT REFERENCES vehicle(id) ON DELETE SET NULL,   -- optional
   water_source_id TEXT REFERENCES water_source(id) ON DELETE SET NULL,
   role            TEXT,
+  request_id      TEXT REFERENCES dispatch_request(id) ON DELETE SET NULL,
   status          TEXT NOT NULL DEFAULT 'Dispatched',
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at      TIMESTAMPTZ,
@@ -239,6 +270,8 @@ CREATE INDEX member_status_idx ON member(status);
 CREATE INDEX incident_status_idx ON incident(status);
 CREATE INDEX incident_created_idx ON incident(created_at DESC);
 CREATE INDEX assignment_incident_idx ON assignment(incident_id);
+CREATE INDEX dispatch_request_status_idx ON dispatch_request(status);
+CREATE INDEX dispatch_request_incident_idx ON dispatch_request(incident_id, requested_at DESC);
 CREATE INDEX restriction_status_idx ON road_restriction(status);
 CREATE INDEX water_source_status_idx ON water_source(status);
 CREATE INDEX water_reading_vehicle_idx ON water_level_reading(vehicle_id, recorded_at DESC);
