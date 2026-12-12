@@ -1,0 +1,115 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "",
+  "buildCommand": "",
+  "outputDirectory": "apps",
+  "redirects": [
+    {
+      "source": "/",
+      "destination": "/ops/",
+      "permanent": false
+    },
+    {
+      "source": "/ops",
+      "destination": "/ops/",
+      "permanent": false
+    },
+    {
+      "source": "/field",
+      "destination": "/field/",
+      "permanent": false
+    },
+    {
+      "source": "/db",
+      "destination": "/db/",
+      "permanent": false
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/accounts/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/accounts/:path*"
+    },
+    {
+      "source": "/assignments/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/assignments/:path*"
+    },
+    {
+      "source": "/auth/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/auth/:path*"
+    },
+    {
+      "source": "/config/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/config/:path*"
+    },
+    {
+      "source": "/dispatch-requests/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/dispatch-requests/:path*"
+    },
+    {
+      "source": "/game/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/game/:path*"
+    },
+    {
+      "source": "/incidents/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/incidents/:path*"
+    },
+    {
+      "source": "/log/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/log/:path*"
+    },
+    {
+      "source": "/members/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/members/:path*"
+    },
+    {
+      "source": "/reporter/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/reporter/:path*"
+    },
+    {
+      "source": "/reset-operations/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/reset-operations/:path*"
+    },
+    {
+      "source": "/road-restrictions/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/road-restrictions/:path*"
+    },
+    {
+      "source": "/routing/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/routing/:path*"
+    },
+    {
+      "source": "/snapshot/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/snapshot/:path*"
+    },
+    {
+      "source": "/stats/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/stats/:path*"
+    },
+    {
+      "source": "/teams/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/teams/:path*"
+    },
+    {
+      "source": "/tiles/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/tiles/:path*"
+    },
+    {
+      "source": "/vehicle-profiles/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/vehicle-profiles/:path*"
+    },
+    {
+      "source": "/vehicles/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/vehicles/:path*"
+    },
+    {
+      "source": "/water-sources/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/water-sources/:path*"
+    },
+    {
+      "source": "/ws/:path*",
+      "destination": "https://GANTI-DENGAN-URL-BACKEND-ANDA.example.com/ws/:path*"
+    }
+  ]
+}
